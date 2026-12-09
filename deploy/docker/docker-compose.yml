@@ -1,0 +1,28 @@
+services:
+  engine:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.vulkan
+    image: qwen4-engine:latest
+    container_name: qwen4-engine
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ${MODEL_DIR:-/models}:/models:ro
+    environment:
+      MODEL: /models/${MODEL_FILE:-Qwen4-35B-A3B-Q4_K_M.gguf}
+      PROFILE: ${PROFILE:-agent}
+      HOST: 0.0.0.0
+      PORT: "8080"
+      LLAMA_EXTRA_ARGS: ""
+    ports:
+      - "8080:8080"
+      - "8090:8090"
+    command: ["/app/scripts/serve.sh", "--host", "0.0.0.0", "--dashboard"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 180s

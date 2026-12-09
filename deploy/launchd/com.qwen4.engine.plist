@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.qwen4.engine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/CHANGE_ME/qwen4-gfx1151-engine/scripts/serve.sh</string>
+    <string>--profile</string><string>agent</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MODEL</key><string>/Users/CHANGE_ME/models/Qwen4-35B-A3B-Q4_K_M.gguf</string>
+    <key>HOST</key><string>127.0.0.1</string>
+    <key>PORT</key><string>8080</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/qwen4-engine.log</string>
+  <key>StandardErrorPath</key><string>/tmp/qwen4-engine.err.log</string>
+</dict>
+</plist>

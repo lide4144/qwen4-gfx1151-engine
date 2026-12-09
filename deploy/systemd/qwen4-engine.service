@@ -1,0 +1,25 @@
+# systemd user unit: ~/.config/systemd/user/qwen4-engine.service
+# install: scripts/install-autostart.sh systemd
+[Unit]
+Description=Qwen4-35B-A3B inference server (llama.cpp fork)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/qwen4-gfx1151-engine
+Environment=MODEL=%h/models/Qwen4-35B-A3B-Q4_K_M.gguf
+Environment=HOST=127.0.0.1
+Environment=PORT=8080
+Environment=LD_LIBRARY_PATH=/opt/rocm/lib
+# profiles: agent (default, 131k ctx) | long (256k) | lowmem (65k q8 KV) | tiny
+Environment=PROFILE=agent
+ExecStart=%h/qwen4-gfx1151-engine/scripts/serve.sh --profile ${PROFILE}
+Restart=on-failure
+RestartSec=5
+# give the model time to load before systemd considers it failed
+TimeoutStartSec=600
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

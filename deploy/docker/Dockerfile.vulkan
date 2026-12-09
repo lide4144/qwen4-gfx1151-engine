@@ -1,0 +1,25 @@
+# Vulkan build (works on AMD/NVIDIA/Intel; host needs /dev/dri and Vulkan loader).
+#   docker build -f deploy/docker/Dockerfile.vulkan -t qwen4-engine .
+#   docker run --rm -it --device /dev/dri -v /models:/models -p 8080:8080 qwen4-engine
+FROM ubuntu:24.04 AS build
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake git libvulkan-dev glslc vulkan-tools ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY fork-patches /src/fork-patches
+RUN git clone --depth 1 https://github.com/ggml-org/llama.cpp . \
+ && git fetch --depth 1 origin 59b7165 && git checkout 59b7165 \
+ && git am /src/fork-patches/*.patch \
+ && cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build build --target llama-server llama-bench -j"$(nproc)"
+
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libvulkan1 mesa-vulkan-drivers libgomp1 python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /src/build/bin/ /app/bin/
+COPY scripts/ /app/scripts/
+ENV MODEL=/models/Qwen4-35B-A3B-Q4_K_M.gguf PORT=8080 HOST=0.0.0.0
+EXPOSE 8080 8090
+CMD ["/app/scripts/serve.sh", "--host", "0.0.0.0"]
