@@ -1,0 +1,1021 @@
+From abeaa2f4e6b54bd7930b6e2269109431cd9729ce Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 09:34:55 -0800
+Subject: [PATCH 35/42] ggml-cuda: shared-expert LDS-decode F16 GEMM default on
+ (+1.4% pp8192; attn_out parity, off)
+
+---
+ ggml/src/ggml-cuda/fusion.cu           |  85 ++++
+ ggml/src/ggml-cuda/ggml-cuda.cu        | 214 ++++++++++
+ ggml/src/ggml-cuda/qwen4-dense-lds.cu  | 527 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qwen4-dense-lds.cuh |  45 +++
+ src/llama-model.cpp                    |  44 +++
+ 5 files changed, 915 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/qwen4-dense-lds.cu
+ create mode 100644 ggml/src/ggml-cuda/qwen4-dense-lds.cuh
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index c7824a4..4f9c3ae 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -15,6 +15,7 @@
+ #include "norm.cuh"
+ #include "quantize.cuh"
+ #include "qwen4-dense-lt.cuh"
++#include "qwen4-dense-lds.cuh"
+ #include "rope.cuh"
+ #include "snake.cuh"
+ #include "softcap.cuh"
+@@ -2800,6 +2801,76 @@ static int ggml_cuda_try_fuse_qwen4_hc_decode(ggml_backend_cuda_context * cuda_c
+ }
+ #endif
+ 
++// Dense-LDS shared expert: [up, gate, GLU, down] as two 256-row LDS-decode WMMA
++// launches. The gate/up pair runs on one Q8_0 shadow with the rows interleaved
++// [gate16 | up16] so the SwiGLU epilogue is register-local, keeps its result in F16
++// and the down projection consumes it directly (no Q8_1 quantize, no F32 GLU tensor).
++// The topology-only checks here are batch independent; the runtime gate is in the op.
++static bool ggml_cuda_match_qwen4_lds_se(const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_qwen4_lds_se_enabled() || i + 3 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * mm0  = cgraph->nodes[i];
++    const ggml_tensor * mm1  = cgraph->nodes[i + 1];
++    const ggml_tensor * glu  = cgraph->nodes[i + 2];
++    const ggml_tensor * down = cgraph->nodes[i + 3];
++    if (mm0->op != GGML_OP_MUL_MAT || mm1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
++            down->op != GGML_OP_MUL_MAT || down->src[1] != glu) {
++        return false;
++    }
++    if (!((glu->src[0] == mm0 && glu->src[1] == mm1) || (glu->src[0] == mm1 && glu->src[1] == mm0))) {
++        return false;
++    }
++    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
++            glu->type != GGML_TYPE_F32 || ggml_get_src_scale(mm0, 0) || ggml_get_src_scale(mm1, 0)) {
++        return false;
++    }
++    const ggml_tensor * x = mm0->src[1];
++    if (x != mm1->src[1] || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
++            !ggml_is_contiguous(down) || down->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
++        return false;
++    }
++    if (ggml_cuda_qwen4_lds_se_shadow(mm0->src[0], mm1->src[0]) == nullptr ||
++            ggml_cuda_qwen4_lds_down_shadow(down->src[0]) == nullptr) {
++        return false;
++    }
++    return true;
++}
++
++static bool ggml_cuda_op_qwen4_lds_se(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
++    const ggml_tensor * mm0  = cgraph->nodes[i];
++    const ggml_tensor * mm1  = cgraph->nodes[i + 1];
++    const ggml_tensor * glu  = cgraph->nodes[i + 2];
++    const ggml_tensor * down = cgraph->nodes[i + 3];
++
++    const qdl_shadow * sh  = ggml_cuda_qwen4_lds_se_shadow(mm0->src[0], mm1->src[0]);
++    const qdl_shadow * shd = ggml_cuda_qwen4_lds_down_shadow(down->src[0]);
++    if (!sh || !shd) {
++        return false;
++    }
++    const int k     = (int) mm0->src[0]->ne[0];
++    const int mid   = (int) mm0->src[0]->ne[1];
++    const int batch = (int) mm0->ne[1];
++    if ((int) down->src[0]->ne[0] != mid ||
++            (int) glu->ne[0] != mid || (int) glu->ne[1] != batch || (int) down->ne[1] != batch) {
++        return false;
++    }
++    if (batch < 128 || !ggml_is_contiguous(mm0->src[1])) {
++        return false;
++    }
++
++    ggml_cuda_pool_alloc<half> tmp(ctx.pool(), (size_t) mid * (size_t) batch);
++    ggml_cuda_qwen4_lds_se_gate_up(*sh, (const float *) mm0->src[1]->data, tmp.get(), k, mid, batch,
++            ctx.stream());
++    ggml_cuda_qwen4_lds_down(*shd, tmp.get(), down->data, (int) down->src[0]->ne[0],
++            (int) down->src[0]->ne[1], batch, ctx.stream());
++
++    static const bool logged = (GGML_LOG_INFO("%s: Qwen4 dense-LDS shared expert active "
++            "(256-row tile, Q8_0 shadow, F16 SwiGLU intermediate)\n", __func__), true);
++    GGML_UNUSED(logged);
++    return true;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ #if defined(GGML_USE_HIP)
+@@ -2809,6 +2880,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     if (int n = ggml_cuda_try_fuse_qwen4_gdn_quant(cuda_ctx, cgraph, i)) {
+         return n;
+     }
++    if (ggml_cuda_match_qwen4_lds_se(cgraph, i)) {
++        const int out = i + 3;
++        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out, 1) &&
++            ggml_cuda_op_qwen4_lds_se(*cuda_ctx, cgraph, i)) {
++            return 3;
++        }
++    }
+     if (ggml_cuda_match_qwen4_se_gate_up(cgraph, i, cuda_ctx->device)) {
+         const int out = i + 2;
+         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1) &&
+@@ -3474,6 +3552,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             add_alloc_deps(i, i + 2);
+         }
+ #endif
++        // dense-LDS shared expert: gate/up/GLU/down keep their inputs alive until the down GEMM
++        if (ggml_cuda_match_qwen4_lds_se(cgraph, i)) {
++            add_alloc_deps(i, i + 3);
++            i += 3;
++            continue;
++        }
++
+         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+             ggml_tensor * glu  = cgraph->nodes[i + 2];
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 61c77ab..3c700ae 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2,6 +2,7 @@
+ #include "moe-i4r.cuh"
+ #include "moe-lds.cuh"
+ #include "qwen4-attn-proj.cuh"
++#include "qwen4-dense-lds.cuh"
+ #include "qwen4-gdn-conv.cuh"
+ #include <unordered_set>
+ #include "ggml-cuda.h"
+@@ -1415,6 +1416,209 @@ static size_t ggml_backend_cuda_qwen4_attn_proj_shadow_prepare(const ggml_tensor
+     return bytes;
+ }
+ 
++// Qwen4 dense-path LDS GEMMs (qwen4-dense-lds.cu): Q8_0 shadows of the shared-expert
++// gate/up pair, the shared-expert down projection and the attention output projection in
++// the 128-bit aligned split layout. Built with cudaMalloc outside the model arena for the
++// same reason as the attention projection shadow (allocating through the weight buft made
++// the backend allocator hand out overlapping ranges).
++static std::unordered_map<const void *, qdl_shadow> & ggml_backend_cuda_qwen4_lds_se_shadows() {
++    static std::unordered_map<const void *, qdl_shadow> shadows;
++    return shadows;
++}
++
++static std::unordered_map<const void *, qdl_shadow> & ggml_backend_cuda_qwen4_lds_down_shadows() {
++    static std::unordered_map<const void *, qdl_shadow> shadows;
++    return shadows;
++}
++
++static std::unordered_map<const void *, qdl_shadow> & ggml_backend_cuda_qwen4_lds_attn_shadows() {
++    static std::unordered_map<const void *, qdl_shadow> shadows;
++    return shadows;
++}
++
++// one dense projection weight: 2D, contiguous, whole 32-value blocks and whole 256-row
++// tiles, on the device that will run the kernel, convertible to f16 for the Q8_0 packer
++static bool ggml_cuda_qwen4_lds_weight_ok(const ggml_tensor * w, int64_t k, int64_t rows, int device) {
++    if (!w || !w->data || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) {
++        return false;
++    }
++    if (w->ne[0] != k || w->ne[1] != rows || w->ne[2] != 1 || w->ne[3] != 1 ||
++            w->op != GGML_OP_NONE || !ggml_is_contiguous(w) || (k % 32) != 0 || (rows % 256) != 0) {
++        return false;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    if (ctx->device != device) {
++        return false;
++    }
++    return ggml_get_to_fp16_cuda(w->type) != nullptr;
++}
++
++static const qdl_shadow * ggml_backend_cuda_qwen4_lds_shadow_alloc(
++        std::unordered_map<const void *, qdl_shadow> & shadows, const void * key, int64_t nblocks, int device) {
++    ggml_cuda_set_device(device);
++    void * data = nullptr;
++    if (cudaMalloc(&data, (size_t) nblocks * 34) != cudaSuccess) {
++        return nullptr;
++    }
++    qdl_shadow sh;
++    sh.data    = data;
++    sh.nblocks = nblocks;
++    return &shadows.emplace(key, sh).first->second;
++}
++
++static const qdl_shadow * ggml_backend_cuda_qwen4_lds_single_shadow(
++        std::unordered_map<const void *, qdl_shadow> & shadows, const ggml_tensor * w) {
++    if (!w || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) {
++        return nullptr;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    const int device = ctx->device;
++    const int64_t k = w->ne[0], rows = w->ne[1];
++    if (!ggml_cuda_qwen4_lds_weight_ok(w, k, rows, device)) {
++        return nullptr;
++    }
++    const auto it = shadows.find(w->data);
++    if (it != shadows.end()) {
++        return &it->second;
++    }
++    ggml_cuda_set_device(device);
++    const int64_t nblocks = rows * k / 32;
++    const qdl_shadow * sh = ggml_backend_cuda_qwen4_lds_shadow_alloc(shadows, w->data, nblocks, device);
++    if (!sh) {
++        GGML_LOG_WARN("%s: %s: dense LDS shadow allocation failed\n", __func__, w->name);
++        return nullptr;
++    }
++    void * tmp = nullptr;
++    if (cudaMalloc(&tmp, (size_t) rows * k * sizeof(half)) != cudaSuccess) {
++        return nullptr;
++    }
++    const auto stream = cudaStreamPerThread;
++    ggml_get_to_fp16_cuda(w->type)(w->data, static_cast<half *>(tmp), rows * k, stream);
++    ggml_cuda_qwen4_lds_pack_q8_0(tmp, const_cast<void *>(sh->data), rows * k, stream);
++    const bool bad = cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess;
++    (void) cudaFree(tmp);
++    if (bad) {
++        GGML_LOG_WARN("%s: %s: dense LDS Q8_0 pack failed\n", __func__, w->name);
++        return nullptr;
++    }
++    return sh;
++}
++
++const qdl_shadow * ggml_cuda_qwen4_lds_down_shadow(const ggml_tensor * w) {
++    return ggml_backend_cuda_qwen4_lds_single_shadow(ggml_backend_cuda_qwen4_lds_down_shadows(), w);
++}
++
++const qdl_shadow * ggml_cuda_qwen4_lds_attn_out_shadow(const ggml_tensor * w) {
++    return ggml_backend_cuda_qwen4_lds_single_shadow(ggml_backend_cuda_qwen4_lds_attn_shadows(), w);
++}
++
++// the shared expert: one shadow holding the [gate16 | up16] interleaved rows the SwiGLU
++// epilogue wants, keyed on the gate weight
++const qdl_shadow * ggml_cuda_qwen4_lds_se_shadow(const ggml_tensor * w0, const ggml_tensor * w1) {
++    if (!w0 || !w1) {
++        return nullptr;
++    }
++    const ggml_tensor * gate = w0;
++    const ggml_tensor * up   = w1;
++    if (!strstr(gate->name, "ffn_gate_shexp")) {
++        if (!strstr(up->name, "ffn_gate_shexp")) {
++            return nullptr;
++        }
++        gate = w1;
++        up   = w0;
++    }
++    if (!gate->buffer || !ggml_backend_buffer_is_cuda(gate->buffer) || up->buffer != gate->buffer) {
++        return nullptr;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(gate->buffer->context);
++    const int device = ctx->device;
++    const int64_t k = gate->ne[0], mid = gate->ne[1];
++    if (mid != up->ne[1] || k != up->ne[0] || !ggml_cuda_qwen4_lds_weight_ok(gate, k, mid, device) ||
++            !ggml_cuda_qwen4_lds_weight_ok(up, k, mid, device) || (mid % 128) != 0) {
++        return nullptr;
++    }
++    auto & shadows = ggml_backend_cuda_qwen4_lds_se_shadows();
++    const auto it = shadows.find(gate->data);
++    if (it != shadows.end()) {
++        return &it->second;
++    }
++    ggml_cuda_set_device(device);
++    const int64_t nblocks = 2 * mid * k / 32;
++    const qdl_shadow * sh = ggml_backend_cuda_qwen4_lds_shadow_alloc(shadows, gate->data, nblocks, device);
++    if (!sh) {
++        GGML_LOG_WARN("%s: %s: shared-expert LDS shadow allocation failed\n", __func__, gate->name);
++        return nullptr;
++    }
++    void * tmp = nullptr;
++    if (cudaMalloc(&tmp, (size_t) 2 * mid * k * sizeof(half)) != cudaSuccess) {
++        return nullptr;
++    }
++    half * g16 = static_cast<half *>(tmp);
++    half * u16 = g16 + mid * k;
++    const auto stream = cudaStreamPerThread;
++    ggml_get_to_fp16_cuda(gate->type)(gate->data, g16, mid * k, stream);
++    ggml_get_to_fp16_cuda(up->type)(up->data, u16, mid * k, stream);
++    ggml_cuda_qwen4_lds_pack_q8_0_pair(g16, u16, const_cast<void *>(sh->data), k, mid, stream);
++    const bool bad = cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess;
++    (void) cudaFree(tmp);
++    if (bad) {
++        GGML_LOG_WARN("%s: %s: shared-expert LDS Q8_0 pack failed\n", __func__, gate->name);
++        return nullptr;
++    }
++    return sh;
++}
++
++// load-time preparation hooks (see llama-model.cpp): build the shadows before any graph
++static size_t ggml_backend_cuda_qwen4_lds_se_prepare(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down) {
++    if (!ggml_cuda_qwen4_lds_se_enabled()) {
++        return 0;
++    }
++    size_t bytes = 0;
++    const qdl_shadow * sh = ggml_cuda_qwen4_lds_se_shadow(gate, up);
++    if (sh) {
++        bytes += (size_t) sh->nblocks * 34;
++    }
++    const qdl_shadow * shd = ggml_cuda_qwen4_lds_down_shadow(down);
++    if (shd) {
++        bytes += (size_t) shd->nblocks * 34;
++    }
++    return bytes;
++}
++
++static size_t ggml_backend_cuda_qwen4_lds_attn_prepare(const ggml_tensor * w) {
++    if (!ggml_cuda_qwen4_lds_attn_enabled()) {
++        return 0;
++    }
++    const qdl_shadow * sh = ggml_cuda_qwen4_lds_attn_out_shadow(w);
++    return sh ? (size_t) sh->nblocks * 34 : 0;
++}
++
++// attention output projection straight off the FlashAttention result (no Q8_1 activation
++// quantize, no separate MUL_MAT); P < 128 stays on the MMQ path
++static bool ggml_cuda_qwen4_lds_attn_out_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++        const ggml_tensor * src1, ggml_tensor * dst) {
++    if (!ggml_cuda_qwen4_lds_attn_enabled() ||
++            strstr(src0->name, ".attn_output.weight") == nullptr) {
++        return false;
++    }
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    const int64_t batch = src1->ne[1];
++    if (batch < 128 || dst->ne[0] != src0->ne[1] || dst->ne[1] != batch || src0->ne[2] != 1 || src0->ne[3] != 1) {
++        return false;
++    }
++    const qdl_shadow * sh = ggml_cuda_qwen4_lds_attn_out_shadow(src0);
++    if (!sh) {
++        return false;
++    }
++    ggml_cuda_qwen4_lds_attn_out(*sh, (const float *) src1->data, dst->data,
++            (int) src0->ne[0], (int) src0->ne[1], (int) batch, ctx.stream());
++    return true;
++}
++
+ // P1a: run the dense prefill GEMM in f16 through hipBLASLt. The GEMM writes f16 and a
+ // separate convert produces the f32 output: hipBLASLt's f32-output kernels are 1.1-1.7x
+ // slower than the 16-bit-output ones on gfx1151, which eats the entire gain at these shapes
+@@ -2971,6 +3175,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    if (ggml_cuda_qwen4_lds_attn_out_gemm(ctx, src0, src1, dst)) {
++        return false;
++    }
++
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+     }
+@@ -5700,6 +5908,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_qwen4_attn_proj_shadow_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_attn_proj_shadow_prepare;
+     }
++    if (strcmp(name, "ggml_backend_qwen4_lds_se_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_lds_se_prepare;
++    }
++    if (strcmp(name, "ggml_backend_qwen4_lds_attn_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_lds_attn_prepare;
++    }
+     if (strcmp(name, "ggml_backend_qwen4_gdn_conv_device_ok") == 0) {
+         return (void *)ggml_cuda_qwen4_gdn_conv_device_ok;
+     }
+diff --git a/ggml/src/ggml-cuda/qwen4-dense-lds.cu b/ggml/src/ggml-cuda/qwen4-dense-lds.cu
+new file mode 100644
+index 0000000..d2444ba
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-dense-lds.cu
+@@ -0,0 +1,527 @@
++// Dense (non-expert) Qwen4 GEMMs on a 256-row LDS-decode F16 WMMA tile for gfx1151.
++//
++// Structure taken from the fused attention projection (qwen4-attn-proj.cu), which is
++// the measured 27.5 TF/s proof point on this silicon:
++//   gufo v0.40.0 (MIT) DenseF16GEMMKernel<256, 128, BK, 8, 1, 4, ...>, CodesToHalves,
++//   block_q8_0 34-byte weight blocks decoded per lane into the LDS stage.
++//   Copyright (c) 2026 gufo contributors; see NOTICE.
++//
++// Differences: the epilogue is one of
++//   * SwiGLU -> F16   shared-expert gate+up (weights interleaved [gate16 | up16] so one
++//                     wave holds both operands of its 16 mid rows in registers),
++//   * F16 in -> F32 out   shared-expert down,
++//   * F32 in -> F32 out   attention output projection (the FA result straight in).
++// No Q8_1 activation quantize and no F32 GLU intermediate on any of the three.
++//
++// A first version split the Q8_0 scale out of the block (codes 32 B + f16 scales array).
++// The separate 2-byte scale load with a row-strided address costs more than it saves:
++// the 34-byte block read is one contiguous fetch per lane and is what the proof point
++// uses, so that is what is kept here.
++
++#include "qwen4-dense-lds.cuh"
++#include "qwen4-attn-proj.cuh"
++
++#include "ggml-backend.h"
++#include "ggml-cuda.h"
++
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++using v16h = _Float16 __attribute__((ext_vector_type(16)));
++using v8f  = float    __attribute__((ext_vector_type(8)));
++
++// Byte permute of two Q8_0 codes into the mantissas of 1024.0, then (x + magic) *
++// scale + bias. From gufo CodesToHalves (the projection kernel uses the same trick).
++static constexpr std::uint32_t kDlMagic = 0x64646464U;
++
++// 32-element K blocks per LDS stage: 2 halves the barriers per K pass and is what
++// the attention projection measured fastest (48 KB of LDS).
++static constexpr int QDL_BK = 2;
++
++static __device__ __forceinline__ void dl_codes_to_halves(
++        std::uint32_t codes, __half2 magic, __half2 scale2, __half2 bias2, __half2 & lo, __half2 & hi) {
++    const std::uint32_t p0 = __builtin_amdgcn_perm(codes, kDlMagic, 0x01050004U);
++    const std::uint32_t p1 = __builtin_amdgcn_perm(codes, kDlMagic, 0x03070206U);
++    lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
++    hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
++}
++
++static __device__ __forceinline__ v8f dl_wmma(v16h a, v16h b, v8f c) {
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++}
++
++// kHalfIn: activation is F16 (the SwiGLU intermediate). kSwiGLU: weights are the
++// interleaved gate/up pair and the output is the F16 [mid, batch] GLU result.
++// Otherwise a plain F32 [rows, batch] GEMM.
++template <bool kHalfIn, bool kSwiGLU, int BN, int BM = 256>
++__launch_bounds__(256) __global__ void qwen4_dense_lds_kernel(
++        const std::uint8_t * __restrict__ w_pack,
++        const void * __restrict__ x, void * __restrict__ out,
++        const int k, const int rows, const int batch) {
++    constexpr int BK = QDL_BK;
++    constexpr int WM = 8;
++    constexpr int WN = 1;
++    constexpr int kRowTiles = BM / 16;
++    constexpr int kTokTiles = BN / 16;
++    constexpr int kWaveRowTiles = kRowTiles / WM;   // 2 for BM = 256, 1 for BM = 128
++    constexpr int kWaveTokTiles = kTokTiles / WN;
++    constexpr int kAUnits = BM * BK;
++    constexpr int kBUnits = BN * BK;
++    constexpr int kAPer   = (kAUnits + 255) / 256;
++    constexpr int kBPer   = (kBUnits + 255) / 256;
++    constexpr int kLdsChunks = BK * (BM + BN) * 4;
++
++    __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsChunks];
++    auto * s_a = reinterpret_cast<uint4 (*)[BM][4]>(s_lds);
++    auto * s_b = reinterpret_cast<uint4 (*)[BN][4]>(s_lds + BK * BM * 4);
++    const auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
++
++    const int num_kb = k / 32;
++    const int tid      = static_cast<int>(threadIdx.x);
++    const int wave_id  = tid >> 5;
++    const int lane_id  = tid & 31;
++    const int sub_lane = lane_id & 15;
++    const int half_id  = lane_id >> 4;
++    const int wave_row = wave_id / WN;
++
++    // grid.x walks the row tiles, grid.y the BN-token tiles: the blocks resident at the
++    // same time share one activation tile (L2) across every row tile.
++    const int r_block = (int) blockIdx.x * BM;
++    const int t_block = (int) blockIdx.y * BN;
++
++    // ---- weight (Q8_0, 34-byte blocks) and activation pointers ----------------
++    const std::uint8_t * a_ptr[kAPer];
++    bool                 a_live[kAPer];
++#pragma unroll
++    for (int q = 0; q < kAPer; ++q) {
++        const int idx = q * 256 + tid;
++        const int r   = r_block + idx / BK;
++        a_live[q] = idx < kAUnits && r < rows;
++        a_ptr[q]  = w_pack + static_cast<std::size_t>(a_live[q] ? r : (rows - 1)) *
++                                static_cast<std::size_t>(num_kb) * 34;
++    }
++
++    const void * b_ptr[kBPer];
++#pragma unroll
++    for (int q = 0; q < kBPer; ++q) {
++        const int idx = q * 256 + tid;
++        const int t   = t_block + idx / BK;
++        b_ptr[q] = (idx < kBUnits && t < batch)
++                ? static_cast<const std::uint8_t *>(x) + static_cast<std::size_t>(t) * k * (kHalfIn ? 2 : 4)
++                : nullptr;
++    }
++
++    uint4  a_codes[kAPer][2];
++    std::uint32_t a_d[kAPer];
++    uint4  b_data[kBPer][4];
++
++    const auto fetch_stage = [&](int kb0) {
++#pragma unroll
++        for (int q = 0; q < kAPer; ++q) {
++            const int kb    = kb0 + (((q * 256) + tid) % BK);
++            const bool live = a_live[q] && kb < num_kb;
++            const std::uint8_t * blk = a_ptr[q] + static_cast<std::size_t>(live ? kb : (num_kb - 1)) * 34;
++            a_d[q] = live ? *reinterpret_cast<const std::uint16_t *>(blk) : 0U;
++            if (live) {
++                __builtin_memcpy(&a_codes[q][0], blk + 2,  16);
++                __builtin_memcpy(&a_codes[q][1], blk + 18, 16);
++            } else {
++                a_codes[q][0] = make_uint4(0u, 0u, 0u, 0u);
++                a_codes[q][1] = make_uint4(0u, 0u, 0u, 0u);
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < kBPer; ++q) {
++            const int kb = kb0 + (((q * 256) + tid) % BK);
++            if (b_ptr[q] != nullptr && kb < num_kb) {
++                if constexpr (kHalfIn) {
++                    const auto * src = reinterpret_cast<const uint4 *>(
++                            static_cast<const std::uint8_t *>(b_ptr[q]) + static_cast<std::size_t>(kb) * 64);
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        b_data[q][c] = src[c];
++                    }
++                } else {
++                    // F32 activations: 32 elements are eight float4, packed to halves
++                    const auto * src = reinterpret_cast<const float4 *>(
++                            static_cast<const std::uint8_t *>(b_ptr[q]) + static_cast<std::size_t>(kb) * 128);
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        const float4 lo = src[2 * c + 0];
++                        const float4 hi = src[2 * c + 1];
++                        uint4 v;
++                        __half * h = reinterpret_cast<__half *>(&v);
++                        h[0] = __float2half_rn(lo.x);
++                        h[1] = __float2half_rn(lo.y);
++                        h[2] = __float2half_rn(lo.z);
++                        h[3] = __float2half_rn(lo.w);
++                        h[4] = __float2half_rn(hi.x);
++                        h[5] = __float2half_rn(hi.y);
++                        h[6] = __float2half_rn(hi.z);
++                        h[7] = __float2half_rn(hi.w);
++                        b_data[q][c] = v;
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    b_data[q][c] = make_uint4(0u, 0u, 0u, 0u);
++                }
++            }
++        }
++    };
++
++    const __half2 magic = __floats2half2_rn(-1152.0F, -1152.0F);
++    const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
++
++    const auto commit_stage = [&]() {
++#pragma unroll
++        for (int q = 0; q < kAPer; ++q) {
++            const int idx = (q * 256) + tid;
++            if (idx >= kAUnits) {
++                break;
++            }
++            const int row = idx / BK;
++            const int kk  = idx % BK;
++            // codes are signed; flipping the sign bit carries q + 128, which the
++            // -1152 magic takes back out.
++            const std::uint32_t words[8] = {
++                a_codes[q][0].x, a_codes[q][0].y, a_codes[q][0].z, a_codes[q][0].w,
++                a_codes[q][1].x, a_codes[q][1].y, a_codes[q][1].z, a_codes[q][1].w};
++            const __half2 scale2 = __half2half2(
++                    __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[q])));
++            __half2 h[16];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                dl_codes_to_halves(words[i] ^ 0x80808080U, magic, scale2, zero2, h[2 * i], h[2 * i + 1]);
++            }
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                uint4 v;
++                __builtin_memcpy(&v, &h[4 * c], 16);
++                s_a[kk][row][swizzle(row, c)] = v;
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < kBPer; ++q) {
++            const int idx = (q * 256) + tid;
++            if (idx >= kBUnits) {
++                break;
++            }
++            const int t  = idx / BK;
++            const int kk = idx % BK;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                s_b[kk][t][swizzle(t, c)] = b_data[q][c];
++            }
++        }
++    };
++
++    v8f acc[kWaveRowTiles][kWaveTokTiles];
++#pragma unroll
++    for (int i = 0; i < kWaveRowTiles; ++i) {
++#pragma unroll
++        for (int j = 0; j < kWaveTokTiles; ++j) {
++            acc[i][j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
++        }
++    }
++
++    fetch_stage(0);
++    for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
++        commit_stage();
++        __syncthreads();
++        if (kb0 + BK < num_kb) {
++            fetch_stage(kb0 + BK);
++        }
++        // keeps the next stage's loads ahead of the matrix work
++        __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++        for (int kb = 0; kb < BK; ++kb) {
++            v16h a_lo[kWaveRowTiles];
++            v16h a_hi[kWaveRowTiles];
++#pragma unroll
++            for (int i = 0; i < kWaveRowTiles; ++i) {
++                const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
++                uint4 c[4];
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    c[q] = s_a[kb][row][swizzle(row, q)];
++                }
++                __builtin_memcpy(&a_lo[i], &c[0], 32);
++                __builtin_memcpy(&a_hi[i], &c[2], 32);
++            }
++#pragma unroll
++            for (int j = 0; j < kWaveTokTiles; ++j) {
++                const int t = j * 16 + sub_lane;
++                uint4 c[4];
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    c[q] = s_b[kb][t][swizzle(t, q)];
++                }
++                v16h b_lo;
++                v16h b_hi;
++                __builtin_memcpy(&b_lo, &c[0], 32);
++                __builtin_memcpy(&b_hi, &c[2], 32);
++#pragma unroll
++                for (int i = 0; i < kWaveRowTiles; ++i) {
++                    acc[i][j] = dl_wmma(a_lo[i], b_lo, acc[i][j]);
++                    acc[i][j] = dl_wmma(a_hi[i], b_hi, acc[i][j]);
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    // ---- epilogue ------------------------------------------------------------
++    // WMMA D fragment: a lane owns ONE column of the 16x16 tile (col = lane % 16, i.e.
++    // the token) and eight rows (row = 2*l + lane/16, i.e. the weight row). ggml wants
++    // the result column-major, out[token * rows + row], so a wave's fragment is
++    // transposed in shared memory first and then written as 16/8 consecutive rows of
++    // one token (16-byte stores to the same 64-byte segment).
++    float * scratch = reinterpret_cast<float *>(s_lds);   // [<rows of this block>][16]
++#pragma unroll
++    for (int j = 0; j < kWaveTokTiles; ++j) {
++        if constexpr (kSwiGLU) {
++            // merged row tiles 2w / 2w+1 are gate / up of the same 16 mid rows
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const float gv = acc[0][j][l];
++                const float uv = acc[1][j][l];
++                scratch[(wave_id * 16 + 2 * l + half_id) * 16 + sub_lane] =
++                    gv / (1.0F + __expf(-gv)) * uv;
++            }
++        } else {
++#pragma unroll
++            for (int i = 0; i < kWaveRowTiles; ++i) {
++#pragma unroll
++                for (int l = 0; l < 8; ++l) {
++                    scratch[((wave_row * kWaveRowTiles + i) * 16 + 2 * l + half_id) * 16 + sub_lane] =
++                        acc[i][j][l];
++                }
++            }
++        }
++        __syncthreads();
++        const int t   = tid & 15;
++        const int g   = tid >> 4;                    // 16 groups over the block's rows
++        const int tok = t_block + j * 16 + t;
++        // one contiguous run of rows per thread, stored as whole 16-byte vectors: a
++        // per-element store would scatter 32 four-byte transactions per instruction
++        if constexpr (kSwiGLU) {
++            // BM/2 mid rows x 16 tokens, (BM/2)/16 channels per thread
++            constexpr int kCh = (BM / 2) / 16;
++            const int mid     = rows / 2;
++            const int c0      = (int) blockIdx.x * (BM / 2) + g * kCh;
++            __half * out_h    = reinterpret_cast<__half *>(out);
++            if (tok < batch && c0 + kCh <= mid) {
++                __half hv[kCh];
++#pragma unroll
++                for (int i = 0; i < kCh; ++i) {
++                    hv[i] = __float2half_rn(scratch[(g * kCh + i) * 16 + t]);
++                }
++                __builtin_memcpy(out_h + (std::size_t) tok * mid + c0, hv, sizeof(hv));
++            }
++        } else {
++            // BM rows x 16 tokens, BM/16 rows per thread
++            constexpr int kCh = BM / 16;
++            const int r0      = r_block + g * kCh;
++            float * out_f     = reinterpret_cast<float *>(out);
++            if (tok < batch && r0 + kCh <= rows) {
++                float fv[kCh];
++#pragma unroll
++                for (int i = 0; i < kCh; ++i) {
++                    fv[i] = scratch[(g * kCh + i) * 16 + t];
++                }
++                __builtin_memcpy(out_f + (std::size_t) tok * rows + r0, fv, sizeof(fv));
++            }
++        }
++        __syncthreads();
++    }
++}
++
++// ---------------------------------------------------------------------------
++// F16 -> block_q8_0 (34 bytes: f16 scale then 32 signed codes), as ggml packs it
++// ---------------------------------------------------------------------------
++static __device__ __forceinline__ void dl_pack32(const __half * x, std::uint8_t * dst, std::int64_t b) {
++    float amax = 0.0F;
++#pragma unroll
++    for (int i = 0; i < 32; ++i) {
++        amax = fmaxf(amax, fabsf(__half2float(x[i])));
++    }
++    const float d  = amax / 127.0F;
++    const float id = d != 0.0F ? 1.0F / d : 0.0F;
++    std::uint8_t * out = dst + b * 34;
++    const std::uint16_t dh = __half_as_ushort(__float2half_rn(d));
++    __builtin_memcpy(out, &dh, 2);
++    for (int i = 0; i < 32; ++i) {
++        out[2 + i] = (std::uint8_t) (std::int8_t) roundf(__half2float(x[i]) * id);
++    }
++}
++
++// src is the f16 dequantization of the Q4_K/Q6_K weight, row-major [rows, k]
++__global__ void qwen4_dense_lds_pack_kernel(const __half * __restrict__ src,
++        std::uint8_t * __restrict__ dst, long long nblocks) {
++    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    dl_pack32(src + b * 32, dst, b);
++}
++
++// pair variant: merged row r = 32*q + i; i < 16 is gate mid row 16q + i, otherwise up
++__global__ void qwen4_dense_lds_pack_pair_kernel(const __half * __restrict__ gate,
++        const __half * __restrict__ up, std::uint8_t * __restrict__ dst,
++        const int k, const int mid, long long nblocks) {
++    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    const int kb = (int) (b % (k / 32));
++    const int mr = (int) (b / (k / 32));
++    const int q  = mr / 32;
++    const int i  = mr % 32;
++    const __half * src = (i < 16 ? gate : up) + ((std::size_t) (q * 16 + (i & 15)) * k + (std::size_t) kb * 32);
++    dl_pack32(src, dst, b);
++}
++
++void ggml_cuda_qwen4_lds_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream) {
++    const long long nblocks = nelem / 32;
++    const int threads = 256;
++    const long long blocks = (nblocks + threads - 1) / threads;
++    qwen4_dense_lds_pack_kernel<<<(unsigned) blocks, threads, 0, stream>>>(
++            static_cast<const __half *>(src), static_cast<std::uint8_t *>(dst), nblocks);
++}
++
++void ggml_cuda_qwen4_lds_pack_q8_0_pair(const void * gate, const void * up, void * dst,
++        int64_t k, int64_t mid, cudaStream_t stream) {
++    const long long nblocks = 2 * mid * k / 32;
++    const int threads = 256;
++    const long long blocks = (nblocks + threads - 1) / threads;
++    qwen4_dense_lds_pack_pair_kernel<<<(unsigned) blocks, threads, 0, stream>>>(
++            static_cast<const __half *>(gate), static_cast<const __half *>(up),
++            static_cast<std::uint8_t *>(dst), (int) k, (int) mid, nblocks);
++}
++
++// ---------------------------------------------------------------------------
++// launches
++// ---------------------------------------------------------------------------
++static inline dim3 qdl_grid(int rows, int batch, int bn, int bm) {
++    return dim3((unsigned) (rows / bm), (unsigned) ((batch + bn - 1) / bn));
++}
++
++// BN = 128 tokens per tile keeps the weight fetch shared by 128 tokens; 64 doubles the
++// number of blocks (better fill on 40 CUs). BM = 128 halves the accumulator and the LDS
++// of the plain GEMM (more blocks per CU).
++static int qdl_bn() {
++    static const int v = []() {
++        const char * e = getenv("LLAMA_HIP_QWEN4_DENSE_LDS_BN");
++        return e ? atoi(e) : 64;
++    }();
++    return (v == 32 || v == 64 || v == 128) ? v : 64;
++}
++
++static int qdl_bm() {
++    static const int v = []() {
++        const char * e = getenv("LLAMA_HIP_QWEN4_DENSE_LDS_BM");
++        return e && atoi(e) == 128 ? 128 : 256;
++    }();
++    return v;
++}
++
++template <int BN>
++static void qdl_launch_swiglu(const qdl_shadow & sh, const float * x, void * out,
++        int k, int mid, int batch, cudaStream_t stream) {
++    const dim3 grid = qdl_grid(2 * mid, batch, BN, 256);
++    qwen4_dense_lds_kernel<false, true, BN, 256><<<grid, 256, 0, stream>>>(
++            static_cast<const std::uint8_t *>(sh.data), x, out, k, 2 * mid, batch);
++}
++
++void ggml_cuda_qwen4_lds_se_gate_up(const qdl_shadow & sh, const float * x, void * out,
++        int k, int mid, int batch, cudaStream_t stream) {
++    if (qdl_bn() == 32) {
++        qdl_launch_swiglu<32>(sh, x, out, k, mid, batch, stream);
++    } else if (qdl_bn() == 64) {
++        qdl_launch_swiglu<64>(sh, x, out, k, mid, batch, stream);
++    } else {
++        qdl_launch_swiglu<128>(sh, x, out, k, mid, batch, stream);
++    }
++}
++
++template <bool kHalfIn, int BN, int BM>
++static void qdl_launch_plain(const qdl_shadow & sh, const void * x, void * out,
++        int k, int rows, int batch, cudaStream_t stream) {
++    const dim3 grid = qdl_grid(rows, batch, BN, BM);
++    qwen4_dense_lds_kernel<kHalfIn, false, BN, BM><<<grid, 256, 0, stream>>>(
++            static_cast<const std::uint8_t *>(sh.data), x, out, k, rows, batch);
++}
++
++#define QDL_PLAIN_DISPATCH(KIND)                                                                    \
++    do {                                                                                            \
++        const int bn = qdl_bn();                                                                    \
++        const int bm = qdl_bm();                                                                    \
++        if (bm == 128) {                                                                            \
++            if (bn == 32) {                                                                         \
++                qdl_launch_plain<KIND, 32, 128>(sh, x, out, k, rows, batch, stream);                \
++            } else if (bn == 64) {                                                                  \
++                qdl_launch_plain<KIND, 64, 128>(sh, x, out, k, rows, batch, stream);                \
++            } else {                                                                                \
++                qdl_launch_plain<KIND, 128, 128>(sh, x, out, k, rows, batch, stream);               \
++            }                                                                                       \
++        } else if (bn == 32) {                                                                      \
++            qdl_launch_plain<KIND, 32, 256>(sh, x, out, k, rows, batch, stream);                    \
++        } else if (bn == 64) {                                                                      \
++            qdl_launch_plain<KIND, 64, 256>(sh, x, out, k, rows, batch, stream);                    \
++        } else {                                                                                    \
++            qdl_launch_plain<KIND, 128, 256>(sh, x, out, k, rows, batch, stream);                   \
++        }                                                                                           \
++    } while (0)
++
++void ggml_cuda_qwen4_lds_down(const qdl_shadow & sh, const void * x, void * out,
++        int k, int rows, int batch, cudaStream_t stream) {
++    QDL_PLAIN_DISPATCH(true);
++}
++
++void ggml_cuda_qwen4_lds_attn_out(const qdl_shadow & sh, const float * x, void * out,
++        int k, int rows, int batch, cudaStream_t stream) {
++    QDL_PLAIN_DISPATCH(false);
++}
++
++// ---------------------------------------------------------------------------
++// switches
++// ---------------------------------------------------------------------------
++// LLAMA_HIP_QWEN4_DENSE_LDS: 0/unset off, 1 both, "se" only the shared expert,
++// "attn" only the attention output projection.
++static int qdl_mode() {
++    static const int mode = []() {
++        const char * v = getenv("LLAMA_HIP_QWEN4_DENSE_LDS");
++        if (v == nullptr) {
++            return 1;  // default on for the shared expert (measured +1.6% prefill); =0 disables
++        }
++        if (!v || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
++            return 0;
++        }
++        if (std::strcmp(v, "se") == 0) {
++            return 1;
++        }
++        if (std::strcmp(v, "attn") == 0) {
++            return 2;
++        }
++        return 3;
++    }();
++    return mode;
++}
++
++bool ggml_cuda_qwen4_lds_se_enabled() {
++    return (qdl_mode() & 1) != 0 && ggml_cuda_qwen4_lds_device_ok();
++}
++
++bool ggml_cuda_qwen4_lds_attn_enabled() {
++    return (qdl_mode() & 2) != 0 && ggml_cuda_qwen4_lds_device_ok();
++}
++
++bool ggml_cuda_qwen4_lds_device_ok() {
++    return ggml_cuda_qwen4_attn_proj_device_ok() != 0;
++}
+diff --git a/ggml/src/ggml-cuda/qwen4-dense-lds.cuh b/ggml/src/ggml-cuda/qwen4-dense-lds.cuh
+new file mode 100644
+index 0000000..2e19594
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-dense-lds.cuh
+@@ -0,0 +1,45 @@
++// Dense (non-expert) Qwen4 GEMMs on the 256-row LDS-decode F16 WMMA tile.
++//
++// The tile/fragment/decode structure is the one that measures 27.5 TF/s for the
++// fused attention projection (qwen4-attn-proj.cu, gufo DenseF16GEMMKernel
++// <256,128,2,...>, MIT). This header is the graph-side interface: shadows built at
++// load, packers, and the three launches.
++#pragma once
++
++#include "common.cuh"
++
++struct ggml_backend_cuda_context;
++struct ggml_tensor;
++
++// block_q8_0 shadow of a dense projection weight (34 bytes per 32 values: f16 scale
++// then 32 signed codes), one contiguous array so a lane fetches its block with one
++// run of loads exactly like the fused attention projection does.
++struct qdl_shadow {
++    const void * data    = nullptr;
++    int64_t      nblocks = 0;
++};
++
++// Dense-LDS path switches (LLAMA_HIP_QWEN4_DENSE_LDS=1|se|attn|0, default off).
++bool ggml_cuda_qwen4_lds_se_enabled();
++bool ggml_cuda_qwen4_lds_attn_enabled();
++// gfx1151 only, like the fused attention projection.
++bool ggml_cuda_qwen4_lds_device_ok();
++
++// shadows (cudaMalloc side buffers built before the graph runs)
++const qdl_shadow * ggml_cuda_qwen4_lds_se_shadow(const ggml_tensor * gate, const ggml_tensor * up);
++const qdl_shadow * ggml_cuda_qwen4_lds_down_shadow(const ggml_tensor * w);
++const qdl_shadow * ggml_cuda_qwen4_lds_attn_out_shadow(const ggml_tensor * w);
++
++// F16 -> block_q8_0. The pair variant writes the [gate16 | up16] interleaved row order
++// the SwiGLU epilogue needs (one wave owns both operands of 16 mid rows).
++void ggml_cuda_qwen4_lds_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream);
++void ggml_cuda_qwen4_lds_pack_q8_0_pair(const void * gate, const void * up, void * dst,
++        int64_t k, int64_t mid, cudaStream_t stream);
++
++// launches (they do no checking; the callers match the graph)
++void ggml_cuda_qwen4_lds_se_gate_up(const qdl_shadow & sh, const float * x, void * out,
++        int k, int mid, int batch, cudaStream_t stream);
++void ggml_cuda_qwen4_lds_down(const qdl_shadow & sh, const void * x, void * out,
++        int k, int rows, int batch, cudaStream_t stream);
++void ggml_cuda_qwen4_lds_attn_out(const qdl_shadow & sh, const float * x, void * out,
++        int k, int rows, int batch, cudaStream_t stream);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 80ebdc0..e90371f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2320,6 +2320,50 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                     __func__, se_count, se_bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
+         }
+ 
++        // Qwen4 dense-LDS GEMMs (LLAMA_HIP_QWEN4_DENSE_LDS=1|se|attn): aligned Q8_0 shadows of
++        // the shared-expert gate+up pair, the shared-expert down projection and the attention
++        // output projection, built here so the kernels never allocate while a graph runs.
++        using lds_se_prepare_fn  = size_t (*)(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *);
++        using lds_one_prepare_fn = size_t (*)(const ggml_tensor *);
++        const char * lds_env = std::getenv("LLAMA_HIP_QWEN4_DENSE_LDS");
++        if (lds_env == nullptr || (lds_env[0] != '\0' && lds_env[0] != '0')) {
++            const int64_t lds_start = ggml_time_us();
++            size_t lds_bytes = 0;
++            int    lds_count = 0;
++            for (const auto & layer : layers) {
++                if (layer.ffn_gate_shexp && layer.ffn_up_shexp && layer.ffn_down_shexp) {
++                    const auto [dev, reg] = layer_dev_reg(layer.ffn_gate_shexp);
++                    GGML_UNUSED(dev);
++                    if (reg) {
++                        const auto prepare = reinterpret_cast<lds_se_prepare_fn>(
++                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_lds_se_prepare"));
++                        if (prepare) {
++                            const size_t added = prepare(layer.ffn_gate_shexp, layer.ffn_up_shexp,
++                                    layer.ffn_down_shexp);
++                            lds_bytes += added;
++                            lds_count += added != 0;
++                        }
++                    }
++                }
++                if (layer.wo) {
++                    const auto [dev, reg] = layer_dev_reg(layer.wo);
++                    GGML_UNUSED(dev);
++                    if (reg) {
++                        const auto prepare = reinterpret_cast<lds_one_prepare_fn>(
++                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_lds_attn_prepare"));
++                        if (prepare) {
++                            const size_t added = prepare(layer.wo);
++                            lds_bytes += added;
++                            lds_count += added != 0;
++                        }
++                    }
++                }
++            }
++            LLAMA_LOG_INFO("%s: Qwen4 dense-LDS Q8_0 shadows for %d projections, %.2f MiB in %.2f ms\n",
++                    __func__, lds_count, lds_bytes / (1024.0 * 1024.0),
++                    (ggml_time_us() - lds_start) / 1000.0);
++        }
++
+         // P1a: f16 shadow of the GDN qkv+gate projection, where 14 of the 30 layers
+         // otherwise fall back to per-call dequant + rocBLAS at prefill sizes.
+         size_t shadow_bytes = 0;
+-- 
+2.43.0
+

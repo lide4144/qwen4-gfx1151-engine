@@ -1,0 +1,252 @@
+diff --git a/ggml/src/ggml-cuda/moe-lds.cu b/ggml/src/ggml-cuda/moe-lds.cu
+index 08c7b04..f8d16dc 100644
+--- a/ggml/src/ggml-cuda/moe-lds.cu
++++ b/ggml/src/ggml-cuda/moe-lds.cu
+@@ -51,6 +51,14 @@ constexpr int kTileTokens = 128;  // tokens per bucket launch (BN)
+ constexpr int kPairRows   = 64;   // gate/up output rows per block
+ constexpr int kDownRows   = 128;  // down output rows per block
+ constexpr int kBk         = 2;    // K32 sub-blocks per stage
++// Down-projection schedule knobs (see docs-lds-down-opt.md). The down GEMM is
++// less arithmetic-dense than gate/up and is LDS-occupancy limited, so it gets
++// its own stage depth, block shape and epilogue chunking.
++constexpr int kDownThreads   = 256;  // 256, or 512 with kDownRows=256
++constexpr int kDownBk        = 2;    // K32 sub-blocks per stage in the down kernel
++constexpr int kDownEpiTokens = 64;   // tokens staged per epilogue chunk
++
++constexpr int kDownActPad    = 1;    // extra 16B pad slot on the activation stride
+ 
+ constexpr std::size_t kQ4KBlockBytes = 144;
+ constexpr std::size_t kQ6KBlockBytes = 210;
+@@ -432,18 +440,25 @@ __launch_bounds__(256) __global__ void moe_lds_pair_q4k(const void * __restrict_
+ // peer value already carries its own scale.
+ // ---------------------------------------------------------------------------
+ 
+-template<bool kQ6>
+-__launch_bounds__(256) __global__ void moe_lds_down(const void * __restrict__ w,
++// kFused: write the top-k-weighted result straight into the FP32 destination
++// (one atomic add per output element) instead of materialising the F16
++// [route][2048] matrix for a separate reduction kernel.
++template<bool kQ6, bool kFused>
++__launch_bounds__(kDownThreads) __global__ void moe_lds_down(const void * __restrict__ w,
+         const __half * __restrict__ x, const int32_t * __restrict__ tiles,
+         const int32_t * __restrict__ pad_bounds, const int32_t * __restrict__ rows_in,
+-        const int32_t * __restrict__ rows_out, __half * __restrict__ out, int m, int k) {
++        const int32_t * __restrict__ rows_out, __half * __restrict__ out, int m, int k,
++        const int32_t * __restrict__ rows_tok, const float * __restrict__ weights,
++        float * __restrict__ acc_out) {
++    constexpr int kBk = kDownBk;          // local schedule (this kernel only)
++    constexpr int kThreads = kDownThreads;
+     constexpr int BN = kTileTokens;
+     constexpr int kTokTiles = BN / 16;
+     constexpr std::size_t kBlockBytes = kQ6 ? kQ6KBlockBytes : kQ4KBlockBytes;
+-    constexpr int kActStride = BN + 1;
++    constexpr int kActStride = BN + kDownActPad;
+     constexpr int kActBytes = kBk * 4 * kActStride * 16;
+-    constexpr int kOutStride = 128 + 8;
+-    constexpr int kEpiTokens = 64;
++    constexpr int kOutStride = kDownRows + 8;
++    constexpr int kEpiTokens = kDownEpiTokens;
+     constexpr int kEpiBytes = kEpiTokens * kOutStride * 2;
+     constexpr int kLdsBytes = kActBytes > kEpiBytes ? kActBytes : kEpiBytes;
+     __shared__ __attribute__((aligned(16))) std::uint8_t lds[kLdsBytes];
+@@ -579,7 +594,6 @@ __launch_bounds__(256) __global__ void moe_lds_down(const void * __restrict__ w,
+             const Half16 a_hi = __builtin_bit_cast(Half16, peer);
+ #pragma unroll
+             for (int j = 0; j < kTokTiles; ++j) {
+-                asm volatile("" ::: "memory");
+                 if (j >= live_tok_tiles) {
+                     continue;
+                 }
+@@ -641,11 +655,12 @@ __launch_bounds__(256) __global__ void moe_lds_down(const void * __restrict__ w,
+             }
+         }
+         __syncthreads();
++        constexpr int kChunks = kDownRows / 8;  // 8 output rows per store chunk
+ #pragma unroll
+-        for (int unit = 0; unit < kEpiTokens * 16 / kThreads; ++unit) {
++        for (int unit = 0; unit < kEpiTokens * kChunks / kThreads; ++unit) {
+             const int flat  = (unit * kThreads) + tid;
+-            const int tr    = flat / 16;
+-            const int chunk = flat % 16;
++            const int tr    = flat / kChunks;
++            const int chunk = flat % kChunks;
+             const int t = t_local + (part * kEpiTokens) + tr;
+             const int r = r_block + (chunk * 8);
+             if (t >= bucket_rows || r >= m) {
+@@ -656,18 +671,50 @@ __launch_bounds__(256) __global__ void moe_lds_down(const void * __restrict__ w,
+                 continue;
+             }
+             const __half * src = scratch + (tr * kOutStride) + (chunk * 8);
+-            __half * o = out + (static_cast<std::size_t>(dst) * m) + r;
+-            if (m % 8 == 0) {
+-                *reinterpret_cast<uint4 *>(o) = *reinterpret_cast<const uint4 *>(src);
+-            } else {
++            if constexpr (kFused) {
++                const int64_t tok = rows_tok[bucket_begin + t];
++                if (tok < 0) {
++                    continue;
++                }
++                const float wgt = weights[dst];
++                float * o = acc_out + (tok * m) + r;
++#pragma unroll
+                 for (int e = 0; e < 8 && r + e < m; ++e) {
+-                    o[e] = src[e];
++                    atomicAdd(o + e, wgt * __half2float(src[e]));
++                }
++            } else {
++                __half * o = out + (static_cast<std::size_t>(dst) * m) + r;
++                if (m % 8 == 0) {
++                    *reinterpret_cast<uint4 *>(o) = *reinterpret_cast<const uint4 *>(src);
++                } else {
++                    for (int e = 0; e < 8 && r + e < m; ++e) {
++                        o[e] = src[e];
++                    }
+                 }
+             }
+         }
+     }
+ }
+ 
++// Initial value for the fused top-k accumulation: the sigmoid-gated shared
++// expert, or zero. Every routed slot then adds its weighted contribution with
++// one atomic add per output element, so the F16 [route][2048] intermediate and
++// the separate reduction kernel disappear from the graph.
++__global__ void moe_lds_shared_init(const float * __restrict__ shared,
++        const float * __restrict__ shared_gate, float * __restrict__ dst,
++        int64_t n_embd, int64_t count) {
++    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i >= count) {
++        return;
++    }
++    float v = 0.0F;
++    if (shared != nullptr) {
++        const float g = shared_gate ? 1.0F / (1.0F + __expf(-shared_gate[i / n_embd])) : 1.0F;
++        v = g * shared[i];
++    }
++    dst[i] = v;
++}
++
+ // ---------------------------------------------------------------------------
+ // F16 top-k reduction (+ optional fused sigmoid-gated shared expert).
+ // ---------------------------------------------------------------------------
+@@ -717,6 +764,13 @@ __global__ void moe_lds_reduce(const __half * __restrict__ experts, const float
+ // Host side.
+ // ---------------------------------------------------------------------------
+ 
++// Fused top-k reduction: LLAMA_HIP_QWEN4_MOE_LDS_REDUCE=atomic. Default is the
++// deterministic split reduction (F16 route matrix + moe_lds_reduce).
++bool ggml_cuda_qwen4_moe_lds_fused_reduce() {
++    const char * v = std::getenv("LLAMA_HIP_QWEN4_MOE_LDS_REDUCE");
++    return v != nullptr && std::strcmp(v, "atomic") == 0;
++}
++
+ bool moe_lds_env(const char * name) {
+     const char * v = std::getenv(name);
+     // Enabled by default on gfx1151 (quality-gated); LLAMA_HIP_QWEN4_MOE_LDS=0 disables.
+@@ -792,24 +846,50 @@ void ggml_cuda_qwen4_moe_lds_run(ggml_backend_cuda_context & ctx, ggml_tensor *
+         moe_lds_pair_q4k<<<grid, kThreads, 0, stream>>>(gate->data, up->data, x_half.get(), s.tiles,
+                 s.pad_bounds, s.rows_token, s.rows_slot, up_half.get(), up_rows, kHidden);
+     }
++    const float * shared      = dst->src[8] ? static_cast<const float *>(dst->src[8]->data) : nullptr;
++    const float * shared_gate = dst->src[9] ? static_cast<const float *>(dst->src[9]->data) : nullptr;
++    float * dst_f32 = static_cast<float *>(dst->data);
++    const bool fused = ggml_cuda_qwen4_moe_lds_fused_reduce();
++
++    if (fused) {
++        moe_lds_shared_init<<<(elements + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
++                shared, shared_gate, dst_f32, kHidden, elements);
++    }
+     {
+         const dim3 grid((down_rows + kDownRows - 1) / kDownRows, ntiles_max);
++        __half * down_out = fused ? nullptr : down_half.get();
++        const int32_t * rows_tok = fused ? s.rows_token : nullptr;
++        const float * wgt = fused ? weights : nullptr;
+         if (down->type == GGML_TYPE_Q6_K) {
+-            moe_lds_down<true><<<grid, kThreads, 0, stream>>>(down->data, up_half.get(), s.tiles,
+-                    s.pad_bounds, s.rows_slot, s.rows_slot, down_half.get(), down_rows, kWidth);
++            if (fused) {
++                moe_lds_down<true, true><<<grid, kDownThreads, 0, stream>>>(down->data, up_half.get(),
++                        s.tiles, s.pad_bounds, s.rows_slot, s.rows_slot, down_out, down_rows, kWidth,
++                        rows_tok, wgt, dst_f32);
++            } else {
++                moe_lds_down<true, false><<<grid, kDownThreads, 0, stream>>>(down->data, up_half.get(),
++                        s.tiles, s.pad_bounds, s.rows_slot, s.rows_slot, down_out, down_rows, kWidth,
++                        rows_tok, wgt, dst_f32);
++            }
+         } else {
+-            moe_lds_down<false><<<grid, kThreads, 0, stream>>>(down->data, up_half.get(), s.tiles,
+-                    s.pad_bounds, s.rows_slot, s.rows_slot, down_half.get(), down_rows, kWidth);
++            if (fused) {
++                moe_lds_down<false, true><<<grid, kDownThreads, 0, stream>>>(down->data, up_half.get(),
++                        s.tiles, s.pad_bounds, s.rows_slot, s.rows_slot, down_out, down_rows, kWidth,
++                        rows_tok, wgt, dst_f32);
++            } else {
++                moe_lds_down<false, false><<<grid, kDownThreads, 0, stream>>>(down->data, up_half.get(),
++                        s.tiles, s.pad_bounds, s.rows_slot, s.rows_slot, down_out, down_rows, kWidth,
++                        rows_tok, wgt, dst_f32);
++            }
+         }
+     }
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    const float * shared      = dst->src[8] ? static_cast<const float *>(dst->src[8]->data) : nullptr;
+-    const float * shared_gate = dst->src[9] ? static_cast<const float *>(dst->src[9]->data) : nullptr;
+-    const dim3 rgrid(tokens, (kHidden / kReduceVec + kThreads - 1) / kThreads);
+-    moe_lds_reduce<<<rgrid, kThreads, 0, stream>>>(down_half.get(), weights, shared, shared_gate,
+-            static_cast<float *>(dst->data), kHidden, kTop);
+-    CUDA_CHECK(cudaGetLastError());
++    if (!fused) {
++        const dim3 rgrid(tokens, (kHidden / kReduceVec + kThreads - 1) / kThreads);
++        moe_lds_reduce<<<rgrid, kThreads, 0, stream>>>(down_half.get(), weights, shared, shared_gate,
++                dst_f32, kHidden, kTop);
++        CUDA_CHECK(cudaGetLastError());
++    }
+ }
+ 
+ // Per-tile FP32 reference check: two tokens routed to three experts (0, 127,
+@@ -907,16 +987,38 @@ void ggml_cuda_qwen4_moe_lds_check(const ggml_tensor * gate, const ggml_tensor *
+         moe_lds_pair_q4k<<<pgrid, kThreads, 0, stream>>>(gate->data, up->data, dev->x, dev->tiles,
+                 dev->pad_bounds, dev->rows_token, dev->rows_slot, dev->up, up_rows, kHidden);
+         const dim3 dgrid((down_rows + kDownRows - 1) / kDownRows, n_experts_test);
++        const bool fused = ggml_cuda_qwen4_moe_lds_fused_reduce();
++        if (fused) {
++            moe_lds_shared_init<<<(rows * kHidden + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
++                    dev->shared, dev->shared_gate, dev->reduce_out, kHidden, rows * kHidden);
++        }
++        __half * down_out = fused ? nullptr : dev->down;
+         if (down->type == GGML_TYPE_Q6_K) {
+-            moe_lds_down<true><<<dgrid, kThreads, 0, stream>>>(down->data, dev->up, dev->tiles,
+-                    dev->pad_bounds, dev->rows_slot, dev->rows_slot, dev->down, down_rows, kWidth);
++            if (fused) {
++                moe_lds_down<true, true><<<dgrid, kDownThreads, 0, stream>>>(down->data, dev->up,
++                        dev->tiles, dev->pad_bounds, dev->rows_slot, dev->rows_slot, nullptr,
++                        down_rows, kWidth, dev->rows_token, dev->weights, dev->reduce_out);
++            } else {
++                moe_lds_down<true, false><<<dgrid, kDownThreads, 0, stream>>>(down->data, dev->up,
++                        dev->tiles, dev->pad_bounds, dev->rows_slot, dev->rows_slot, down_out,
++                        down_rows, kWidth, nullptr, nullptr, nullptr);
++            }
+         } else {
+-            moe_lds_down<false><<<dgrid, kThreads, 0, stream>>>(down->data, dev->up, dev->tiles,
+-                    dev->pad_bounds, dev->rows_slot, dev->rows_slot, dev->down, down_rows, kWidth);
++            if (fused) {
++                moe_lds_down<false, true><<<dgrid, kDownThreads, 0, stream>>>(down->data, dev->up,
++                        dev->tiles, dev->pad_bounds, dev->rows_slot, dev->rows_slot, nullptr,
++                        down_rows, kWidth, dev->rows_token, dev->weights, dev->reduce_out);
++            } else {
++                moe_lds_down<false, false><<<dgrid, kDownThreads, 0, stream>>>(down->data, dev->up,
++                        dev->tiles, dev->pad_bounds, dev->rows_slot, dev->rows_slot, down_out,
++                        down_rows, kWidth, nullptr, nullptr, nullptr);
++            }
++        }
++        if (!fused) {
++            const dim3 rgrid(rows, (kHidden / kReduceVec + kThreads - 1) / kThreads);
++            moe_lds_reduce<<<rgrid, kThreads, 0, stream>>>(dev->down, dev->weights, dev->shared,
++                    dev->shared_gate, dev->reduce_out, kHidden, top_test);
+         }
+-        const dim3 rgrid(rows, (kHidden / kReduceVec + kThreads - 1) / kThreads);
+-        moe_lds_reduce<<<rgrid, kThreads, 0, stream>>>(dev->down, dev->weights, dev->shared,
+-                dev->shared_gate, dev->reduce_out, kHidden, top_test);
+         CUDA_CHECK(cudaGetLastError());
+         CUDA_CHECK(cudaStreamSynchronize(stream));
+     };

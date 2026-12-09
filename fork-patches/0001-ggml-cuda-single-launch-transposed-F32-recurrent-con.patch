@@ -1,0 +1,164 @@
+From 4a53e79cc9ba8ce1d954b5c55449c72f243ed7a7 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 19:25:11 -0800
+Subject: [PATCH 01/42] ggml-cuda: single-launch transposed F32 recurrent-conv
+ concat for qwen4exp (pp8192 +1.6%)
+
+---
+ ggml/src/ggml-cuda/concat.cu | 87 ++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp   | 18 +++++++-
+ 2 files changed, 103 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/concat.cu b/ggml/src/ggml-cuda/concat.cu
+index 7391f99..58e1618 100644
+--- a/ggml/src/ggml-cuda/concat.cu
++++ b/ggml/src/ggml-cuda/concat.cu
+@@ -303,6 +303,63 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
+     }
+ }
+ 
++// Index pools and their tails are contiguous, with one row per token.
++static __global__ void concat_index_rows(const uint32_t * src0, const uint32_t * src1, uint32_t * dst,
++                                        int64_t width0, int64_t width1) {
++    ggml_cuda_pdl_sync();
++    const int64_t row = blockIdx.y;
++    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (col < width0 + width1) {
++        dst[row * (width0 + width1) + col] = col < width0 ?
++            src0[row * width0 + col] : src1[row * width1 + col - width0];
++    }
++}
++
++static constexpr int concat_tile = 32;
++static constexpr int concat_tile_rows = 8;
++
++// Prepend the recurrent history while transposing the token activations.
++// The padded tile makes both global memory accesses coalesced.
++static __global__ void concat_transposed_rows(const uint32_t * history, const uint32_t * tokens, uint32_t * dst,
++                                             int64_t n_hist, int64_t n_tokens, int64_t n_channels, int64_t token_stride) {
++    __shared__ uint32_t tile[concat_tile][concat_tile + 1];
++    ggml_cuda_pdl_sync();
++
++    const int64_t batch_channel = (int64_t) blockIdx.z * n_channels;
++    const int64_t channel_base = (int64_t) blockIdx.y * concat_tile;
++    const int64_t token_base = (int64_t) blockIdx.x * concat_tile;
++    const int64_t read_channel = channel_base + threadIdx.x;
++    tokens += (int64_t) blockIdx.z * n_tokens * token_stride;
++    history += batch_channel * n_hist;
++    dst += batch_channel * (n_hist + n_tokens);
++
++    for (int j = 0; j < concat_tile; j += concat_tile_rows) {
++        const int64_t token = token_base + threadIdx.y + j;
++        if (read_channel < n_channels && token < n_tokens) {
++            tile[threadIdx.y + j][threadIdx.x] = tokens[token * token_stride + read_channel];
++        }
++    }
++    __syncthreads();
++
++    const int64_t write_token = token_base + threadIdx.x;
++    for (int j = 0; j < concat_tile; j += concat_tile_rows) {
++        const int64_t channel = channel_base + threadIdx.y + j;
++        if (channel < n_channels && write_token < n_tokens) {
++            dst[channel * (n_hist + n_tokens) + n_hist + write_token] = tile[threadIdx.x][threadIdx.y + j];
++        }
++    }
++
++    if (blockIdx.x == 0) {
++        for (int64_t i = threadIdx.y * concat_tile + threadIdx.x; i < concat_tile * n_hist;
++             i += concat_tile * concat_tile_rows) {
++            const int64_t channel = channel_base + i / n_hist;
++            if (channel < n_channels) {
++                dst[channel * (n_hist + n_tokens) + i % n_hist] = history[channel * n_hist + i % n_hist];
++            }
++        }
++    }
++}
++
+ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+@@ -314,6 +371,36 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(src0->type == src1->type);
+     GGML_ASSERT(dst->type  == src0->type);
+ 
++    if (dim == 0 && dst->type == GGML_TYPE_I32 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
++        dst->ne[0] >= CUDA_CONCAT_BLOCK_SIZE / 2 && dst->ne[0] <= INT32_MAX &&
++        dst->ne[1] > 0 && dst->ne[1] <= 65535 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
++        const dim3 grid((dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, dst->ne[1]);
++        const ggml_cuda_kernel_launch_params params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
++        ggml_cuda_kernel_launch(concat_index_rows, params, (const uint32_t *) src0->data,
++                                (const uint32_t *) src1->data, (uint32_t *) dst->data, src0->ne[0], src1->ne[0]);
++        return;
++    }
++
++    // The token pitch can include other projections, as in Qwen4's joined QKV/Z output.
++    const int64_t n_tokens = src1->ne[0];
++    const int64_t n_channels = src1->ne[1];
++    if (dim == 0 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src0) &&
++        src0->ne[0] > 0 && src0->ne[0] <= concat_tile && n_tokens >= concat_tile && n_channels >= concat_tile &&
++        n_tokens <= INT32_MAX && n_channels <= concat_tile * 65535 &&
++        dst->ne[2] > 0 && dst->ne[2] <= 65535 && dst->ne[3] == 1 &&
++        src1->nb[1] == sizeof(uint32_t) && src1->nb[0] % sizeof(uint32_t) == 0 &&
++        src1->nb[0] >= n_channels * sizeof(uint32_t) &&
++        src1->nb[2] == n_tokens * src1->nb[0]) {
++        const dim3 grid((n_tokens + concat_tile - 1) / concat_tile,
++                        (n_channels + concat_tile - 1) / concat_tile, dst->ne[2]);
++        const dim3 block(concat_tile, concat_tile_rows);
++        const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
++        ggml_cuda_kernel_launch(concat_transposed_rows, params, (const uint32_t *) src0->data,
++                                (const uint32_t *) src1->data, (uint32_t *) dst->data,
++                                src0->ne[0], n_tokens, n_channels, (int64_t) (src1->nb[0] / sizeof(uint32_t)));
++        return;
++    }
++
+     if (ggml_is_quantized(src0->type)) {
+         if (dim == 3) {
+             GGML_ASSERT(ggml_is_contiguous(src0));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 520f314..5abd5b5 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8521,7 +8521,7 @@ struct test_concat : public test_case {
+     const std::array<int64_t, 4> ne_a;
+     const int64_t ne_b_d;
+     const int dim;
+-    const int v; // view (1 << 0: non-cont a (first 3 dim), 1 << 1: non-cont b (first 3 dim), 1 << 2: non-cont a (last 2 dim), 1 << 3: non-cont b (last 2 dim), 1 << 4: transposed b)
++    const int v; // view (1 << 0: non-cont a (first 3 dim), 1 << 1: non-cont b (first 3 dim), 1 << 2: non-cont a (last 2 dim), 1 << 3: non-cont b (last 2 dim), 1 << 4: transposed b, 1 << 5: pad rows before transposing b)
+ 
+     std::string vars() override {
+         return VARS_TO_STR5(type, ne_a, ne_b_d, dim, v);
+@@ -8605,9 +8605,17 @@ struct test_concat : public test_case {
+             ggml_set_name(b, "view_of_b");
+         } else if (v & 16) {
+             auto ne = ne_b; std::swap(ne[0], ne[1]);
+-            b = ggml_new_tensor(ctx, type, 4, ne.data());
++            auto padded = ne;
++            if (v & 32) {
++                padded[0] += 11;
++            }
++            b = ggml_new_tensor(ctx, type, 4, padded.data());
+             ggml_set_name(b, "b");
+ 
++            if (v & 32) {
++                b = ggml_view_4d(ctx, b, ne[0], ne[1], ne[2], ne[3], b->nb[1], b->nb[2], b->nb[3], 0);
++                ggml_set_name(b, "padded_view_of_b");
++            }
+             b = ggml_transpose(ctx, b);
+             ggml_set_name(b, "transpose_of_b");
+         } else {
+@@ -14894,6 +14902,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {98306, 8, 1, 1}, 286, 0, 0));
+     test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {98306, 8, 1, 1}, 286, 0, 0));
+ 
++    // Qwen4 index rows with an unaligned pool/tail boundary.
++    test_cases.emplace_back(new test_concat(GGML_TYPE_I32, {253, 37, 1, 1}, 7, 0, 0));
++
++    // Batched recurrent history with padded token strides and partial tiles on both axes.
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 37, 3, 1}, 61, 0, 48));
++
+     // GDN conv_input
+     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+         for (int64_t ne_b_d : { 31, 32, 33, 64 }) {
+-- 
+2.43.0
+

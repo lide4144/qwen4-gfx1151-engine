@@ -1,0 +1,50 @@
+From 2803ce37c9f630eab4a0ba4d8a70d17ff16ac2c2 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Mon, 7 Dec 2026 20:47:18 -0800
+Subject: [PATCH 28/42] ggml: scope the MTP draft shortlist to the draft graph
+ only (main logits were restricted; PPL inf bug)
+
+---
+ src/models/qwen4exp.cpp | 26 +-------------------------
+ 1 file changed, 1 insertion(+), 25 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1796952..2def784 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -644,31 +644,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    // Draft-only vocabulary shortlist: the MTP head proposes from the leading
+-    // rows of the (shared) target head and the target verifies with the full
+-    // head, so this changes proposal traffic only, never the accepted
+-    // distribution.  The logits keep the full vocabulary shape with -inf on the
+-    // excluded rows, so the samplers and the backend sampling path are
+-    // untouched.  LLAMA_QWEN4_MTP_SHORTLIST=<rows> overrides the default, 0 disables it.
+-    {
+-        static const int64_t n_shortlist = []() {
+-            const char * env = std::getenv("LLAMA_QWEN4_MTP_SHORTLIST");
+-            // 98304 rows is 40% of the vocabulary and covers ASCII, code and the common
+-            // CJK range; the remainder is padded with -inf so only the draft sampler sees it
+-            return env ? (int64_t) std::atoll(env) : (int64_t) 98304;
+-        }();
+-        if (n_shortlist > 0 && n_shortlist < model.output->ne[1]) {
+-            ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_shortlist,
+-                    model.output->nb[1], 0);
+-            cur = build_lora_mm(w, cur);
+-            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+-                    model.output->ne[1] - n_shortlist, cur->ne[1]);
+-            pad = ggml_fill(ctx0, pad, -INFINITY);
+-            cur = ggml_concat(ctx0, cur, pad, 0);
+-        } else {
+-            cur = build_lora_mm(model.output, cur);
+-        }
+-    }
++    cur = build_lora_mm(model.output, cur);  // main graph: full-vocabulary logits (shortlist is draft-only)
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+-- 
+2.43.0
+

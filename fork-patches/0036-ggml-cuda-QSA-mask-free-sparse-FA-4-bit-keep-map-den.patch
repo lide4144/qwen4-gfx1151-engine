@@ -1,0 +1,572 @@
+From e0b145b66039f9ae13a8ba9fed406b71dde0bce5 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 11:01:07 -0800
+Subject: [PATCH 36/42] ggml-cuda: QSA mask-free sparse FA (4-bit keep map,
+ dense prefix, per-tile kv bound): 32K +4.0%, 64K +6.6%, gate 31/32
+
+---
+ docs/qsa-phase2c-report.md           | 125 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-common.cuh  |  12 ++-
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh |  48 ++++++++--
+ ggml/src/ggml-cuda/fattn-qsa.cu      | 123 ++++++++++++++------------
+ ggml/src/ggml.c                      |   4 +-
+ src/models/qwen4exp.cpp              |  14 ++-
+ 6 files changed, 260 insertions(+), 66 deletions(-)
+ create mode 100644 docs/qsa-phase2c-report.md
+
+diff --git a/docs/qsa-phase2c-report.md b/docs/qsa-phase2c-report.md
+new file mode 100644
+index 0000000..0c4249b
+--- /dev/null
++++ b/docs/qsa-phase2c-report.md
+@@ -0,0 +1,125 @@
++# QSA Phase 2c — mask-free sparse FA tile, 8-query union tile
++
++Status: implemented and validated on the gfx1151 box; changes are **uncommitted**
++(`ggml/src/ggml-cuda/fattn-qsa.cu`, `fattn-mma-f16.cuh`, `fattn-common.cuh`, `ggml/src/ggml.c`,
++`src/models/qwen4exp.cpp`). Phase 2b's per-4-query rows + compact F16 mask pair is gone.
++
++## 1. What landed
++
++### (a) no materialised mask: per-column 4-bit keep map + compacted rows + per-tile K/V bound
++
++`GGML_OP_FLASH_ATTN_EXT_QSA` no longer allocates the `[n_cols, tile_q]` F16 compact mask
++(8448x4 half = 67 KB per tile, rewritten every layer/ubatch) and no longer runs the
++`flash_attn_mask_to_KV_max` scan over it. Per tile the expand kernel now writes
++
++* `rows[n_cols]` i32 — **the live cells as a dense prefix**: the union cells
++  (`u*kpool + j`, unchanged positions) followed by the tails (slot-major, so a tail column's
++  owner query is `(c - nu*kpool) & (tile_q-1)`), then `-1` padding;
++* `keep[n_cols]` u8 — **bit q set when query q of the tile selects column c**, 0 for padding
++  and for columns whose gathered K/V row is padding. This is the whole mask: 4 bits per
++  column instead of 8 bytes;
++* `kvmax[n_tile]` i32 — the live column count rounded up to `FATTN_KQ_STRIDE` (256).
++
++The MMA tile reads `keep[k_VKQ_0 + i]` in `flash_attn_ext_f16_load_mask` (branch
++`use_kv_rows`) and writes `0` / `-inf` into the LDS tile mask exactly as before. `kvmax` is
++handed to the shared launcher (`launch_fattn(..., kv_max_in)`, a device-to-device copy into
++the existing `KV_max` slot, `scan_mask` disabled) so the tile stops at its own live count:
++the padded union slots no longer cost K/V bandwidth. At 64K the processed columns drop from
++8448 to ~5400 per tile (-35 %), at 32K to ~5100.
++
++Numerics: identical selected cells, identical cell order (union order + tails), same F32
++online softmax, same f16 K/V, same f16 PV accumulators — the mask values are the same
++0/-inf. The only change is that all-`-inf` trailing columns are no longer walked.
++
++**Landmine documented in the code**: the QSA launcher views Q as `[D, tile_q, H, n_tile]`, so
++the FA kernel's `sequence` (the `ne03` slot) *is the query tile index* and `jt` is always 0.
++The union record / row list of a tile is therefore reached through `sequence`
++(`mask_h = mask + s33*(sequence%ne33)`, `indices = kv_rows + sequence*ne11`), never through
++`jt`. The keep map is addressed exactly like the old mask (`M.ne[3] = n_tile`,
++`M.nb[3] = n_cols`), so `mask_h` already points at the tile's byte block.
++
++### (b) 8-query union tile, env-gated
++
++`LLAMA_QWEN4_QSA_TILE_Q=8` builds the union over 8 queries (`ggml_qsa_union(..., 8, 0)`,
++`u_max = min(8*n_top, n_pool) = 4096`, `n_cols = 16640`) and dispatches the
++`<256,256,8,8>` MMA tile (`ncols = 64`). `ggml.c` now accepts `tile_q` 4 or 8 and derives the
++`n_tokens` alignment from it. Default stays 4.
++
++## 2. Speed (counterbalanced ABBA, one GPU job, idle box)
++
++`llama-bench -b 8192 -ub 1536 -fa on -n 0 -r 1`, pristine v1.9 lib (`/tmp/libA_orig.so`) vs
++this tree (`/tmp/libB_final.so`), order A B B A, GPU edge 72-73 C (bar: < 92 C):
++
++| pp | A (pristine) | B (this tree) | delta |
++|---:|---:|---:|---:|
++| 8192 | 1973.9 / 1935.8 | 1942.7 / 1931.0 | -0.9 % (sparse is not active at 8K) |
++| 32768 | 1614.0 / 1581.2 | 1665.5 / 1657.4 | **+4.0 %** |
++| 65536 | 1456.1 / 1454.6 | 1552.9 / 1549.5 | **+6.6 %** |
++
++Note the box drifts: the same pristine lib measured 2107 tok/s at pp8192 earlier in the
++session and 1955 now, hence the ABBA and medians rather than absolute numbers.
++
++Kernel trace (rocprofv3, `-p 65536 -r 1`, includes the warmup pass):
++
++| | phase 2b | this tree |
++|---|---:|---:|
++| sparse FA kernel | 19.58 s (23.3 %) | **15.43 s (18.7 %)** |
++| attention total | 22.94 s (27.0 %) | 18.59 s (22.6 %) |
++| indexer + select | 6.21 s (7.3 %) | 6.24 s (7.6 %) |
++| trace total | 86.7 s | 82.4 s |
++
++So the FA kernel itself is 21 % faster at 64K; end to end that is 6.6 % because the sparse
++path only covers the ubatches with `n_kv >= 16384` (about 3/4 of a 64K prefill, roughly half
++at 32K, none at 8-16K).
++
++### (b) result: neutral, and why
++
++| pp | tile_q=4 | tile_q=8 |
++|---:|---:|---:|
++| 32768 | 1719 / 1661 (ABBA) | 1676 |
++| 65536 | 1552 / 1551 (ABBA) | 1551 |
++
++The 8-query union is not 1.3x but ~1.45x larger in cells and `n_cols` doubles (16640 vs
++8448), so per query the walked cells fall ~30 % while the KQ/PV work per query rises ~36 %.
++After (a) compacted the list, the tile is no longer K/V bandwidth bound, so the reuse win and
++the extra MMA work cancel. Kept as an env switch; not a win at 32K-64K on this box.
++
++## 3. Quality evidence
++
++* `test-qsa-fa` (dense-mask FA vs sparse FA on the same picks, CUDA, one graph):
++  default `max|d| 3.09e-04 rel-L2 1.50e-03`, `--shuffle` 3.09e-04, `--dead-query` 3.28e-04,
++  `n_kv=32768 u_max=1024` 4.91e-04, `n_kv=65536 u_max=2048` 5.34e-04, `n_tokens=16` 1.25e-04
++  — all PARITY OK, 0 outliers > 2e-3. Also re-verified with per-tile-disjoint picks (a test
++  variant where every tile selects a different, non-overlapping pool range).
++* `test-backend-ops`: `FLASH_ATTN_EXT_QSA` 2/2 backends OK, `QSA_UNION` 2/2 OK, the whole
++  `FLASH_ATTN_EXT` family OK (the shared launcher signature changed).
++* PPL, f16 KV, `-fa on`, `-b 8192 -ub 1536`:
++
++| run | dense | sparse | delta |
++|---|---:|---:|---:|
++| WikiText-2 en, `-c 16384 --chunks 8` | 5.7768 ± 0.0551 | **5.7790** ± 0.0552 | +0.04 % |
++| WikiText-2 en, `-c 32768 --chunks 4`, tile_q=4 | 6.8112 ± 0.0680 | **6.8130** ± 0.0680 | +0.03 % |
++| same, tile_q=8 | 6.8112 | **6.8139** ± 0.0680 | +0.04 % |
++
++  All inside the ±1 % confidence interval; same-selection semantics preserved. The 32K
++  perplexity runs also used 151 s (dense) vs 137 s (sparse) wall time, consistent with the
++  bench deltas.
++
++## 4. Remaining headroom
++
++* The sparse tile is now **15.4 s / 740 calls = 20.8 ms** per call at 64K for ~5400 columns x 4
++  queries, i.e. 5.2 ms per query vs 3.6 ms for the dense 16-query tile at the same context.
++  The remaining 1.45x per-query penalty is the 4-query tile itself (K/V fetched once per 4
++  queries instead of 16) — (b) does not fix it because the union grows. A wider tile only
++  pays if the union can be kept near the 4-query size (e.g. per-query row lists with a
++  shared-union fallback, or an 8-query tile whose queries are picked to be *adjacent*
++  neighbours in the token stream, which do not overlap more but do share more pools).
++* Indexer 4.2 s + select 2.0 s = 7.6 % of the 64K pass: item (c) (chunked top-k with a running
++  top-512 in MALL instead of the full `[n_pool, n_tokens]` score matrix) is untouched and is
++  the largest single remaining item on the QSA path.
++* The `n_kv >= 16384` gate leaves 8K/16K dense. With the cheaper FA the crossover may have
++  moved down; at `-p 16384` this tree measures 1807 vs 1838 pristine (-1.7 %), so the gate is
++  still roughly right, but a 12288 threshold is worth a sweep.
++* FA is 18.7 % of a 64K pass and the union covers ~8 % of the cache there; the theoretical
++  floor for the current design is another ~7-8 % of total, and reaching it needs the
++  per-query row list (no union padding at all) rather than more tile tuning.
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 7c11b53..9470b5c 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1310,7 +1310,7 @@ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+     const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const int * kv_max_in = nullptr
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1474,11 +1474,19 @@ void launch_fattn(
+         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+     }
+ 
++    // QSA: the consumer supplies the per-tile K/V column bound directly (the tile's live union
++    // cells rounded up to FATTN_KQ_STRIDE), so the mask scan is skipped entirely.
++    if (kv_max_in) {
++        const int ne_KV_max = ntiles_x*Q->ne[3];
++        KV_max.alloc(ne_KV_max);
++        CUDA_CHECK(cudaMemcpyAsync(KV_max.ptr, kv_max_in, ne_KV_max*sizeof(int), cudaMemcpyDeviceToDevice, main_stream));
++    }
++
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+     // The scan reads ncols1 mask rows per tile, including the last tile.
+-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
++    const bool scan_mask = !kv_max_in && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 9697b60..bca07b2 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -418,13 +418,34 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
+ 
+ // ------------------------------------------------------------------------------------------------------------------
+ 
+-template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
++template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse, bool use_kv_rows = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
+         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
+         const int32_t * const __restrict__ indices) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+-    if constexpr (use_cp_async) {
++    if constexpr (use_kv_rows) {
++        // QSA keeps a 4 bit per column keep map instead of a mask tensor: byte c of the tile's
++        // map has bit q set when query q of the tile selects column c. Bytes at or above the
++        // tile's live count are zero, and so are columns whose gathered K/V row is padding.
++        const uint8_t * const keep_h = (const uint8_t *) mask_h;
++        const half keep = __float2half(0.0f);
++        const half drop = __ushort_as_half((unsigned short) 0xFC00);
++#pragma unroll
++        for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
++            const int j_sram = j1 + threadIdx.y;
++            if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
++                break;
++            }
++#pragma unroll
++            for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
++                const int i = i0 + threadIdx.x;
++                const int c = k_VKQ_0 + i;
++                tile_mask[j_sram*(nbatch_fa + 8) + i] =
++                    (i < i_sup && ((keep_h[c] >> j_sram) & 1u)) ? keep : drop;
++            }
++        }
++    } else if constexpr (use_cp_async) {
+         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
+         static_assert(!oob_check, "OOB check incompatible with cp_async");
+         static_assert(!use_sparse, "sparse gather incompatible with cp_async");
+@@ -585,7 +606,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         // the sparse mask values are gathered per element, always load them synchronously
+         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
+         if (ncols2 > 1 || mask_h) {
+-            flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
++            flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, use_kv_rows>
+                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
+         }
+     }
+@@ -933,7 +954,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         __syncthreads();
+         if (!last_iter) {
+             if (ncols2 > 1 || mask_h) {
+-                flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
++                flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, use_kv_rows>
+                     (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+             }
+             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+@@ -1378,7 +1399,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         constexpr bool oob_check    = false;
+         constexpr int  k_VKQ_sup    = nbatch_fa;
+         if (ncols2 > 1 || mask_h) {
+-            flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
++            flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, use_kv_rows>
+                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+         }
+         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+@@ -2091,7 +2112,8 @@ static __global__ void flash_attn_ext_f16(
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
+ 
+ template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool q_share = false, bool use_kv_rows = false>
+-void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++static void ggml_cuda_flash_attn_ext_mma_f16_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++        const int * kv_max_in) {
+     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
+     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
+ 
+@@ -2192,7 +2214,19 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+ 
+     const bool async_kv_preload = nstages == 2 && !use_sparse;
+     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
++        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload,
++         kv_max_in);
++}
++
++template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool q_share = false, bool use_kv_rows = false>
++void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_flash_attn_ext_mma_f16_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, q_share, use_kv_rows>(ctx, dst, nullptr);
++}
++
++// QSA sparse entry point: the per-tile K/V column bound replaces the compact-mask scan.
++template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool q_share = false, bool use_kv_rows = false>
++void ggml_cuda_flash_attn_ext_mma_f16_case_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int * kv_max_in) {
++    ggml_cuda_flash_attn_ext_mma_f16_impl<DKQ, DV, ncols1, ncols2, type_K, type_V, q_share, use_kv_rows>(ctx, dst, kv_max_in);
+ }
+ 
+ 
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
+index c2cc898..b6971f0 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa.cu
+@@ -1,36 +1,43 @@
+ #include "fattn-qsa.cuh"
+ #include "fattn-mma-f16.cuh"
+ 
+-// Sparse QSA FlashAttention block: 4-query tile x KV head.
++// Sparse QSA FlashAttention block: tile_q-query tile x KV head.
+ //
+ // GGML_OP_FLASH_ATTN_EXT_QSA consumes the device-side union of Phase 2a
+-// ([n_union, ids, qmask[4][W], tail[4][kpool-1]] per 4-query tile) and runs the
++// ([n_union, ids, qmask[tile_q][W], tail[tile_q][kpool-1]] per tile) and runs the
+ // attention over the union cells only, with the per-query qmask as the mask.
+ //
+-// The kernel body is the tuned gfx1151 MMA FlashAttention tile: the union is
+-// expanded on the device into a compact per-tile row list plus a compact
+-// [n_cols, 4] mask (both a small fraction of the dense [n_kv, n_tokens] mask),
+-// and the existing MMA kernel is launched with K/V row indirection. The block
+-// then computes 4 queries x (n_head/n_head_kv) query heads against one shared
+-// union list, exactly like the dense path computes them against the dense KV
+-// cache - just over 8-15% of the cells. Numerics: same F32 online softmax, same
+-// KQ scale, same K/V types, so selected-set equivalence implies output parity.
++// The union is expanded on the device into
++//   - rows: the live cells of the tile as a dense prefix (union cells, then the tails, then -1),
++//   - keep: one byte per column, bit q set when query q of the tile selects the column,
++//   - kvmax: the columns the MMA tile has to walk (live count rounded up to FATTN_KQ_STRIDE).
++// Neither the dense [n_kv, n_tokens] mask nor the old compact F16 [n_cols, tile_q] mask exists
++// any more: the MMA tile derives its mask from the keep byte (4 bits) of each column. The
++// padding of the union no longer costs K/V bandwidth because the tile stops at its live count.
+ 
+-#define QSA_FA_TILE_Q 4
++#define QSA_FA_MAX_TILE_Q 8
+ 
+ static __device__ __forceinline__ half qsa_fa_neg_inf() {
+     return __ushort_as_half((unsigned short) 0xFC00);
+ }
+ 
+-// rows [n_cols, n_tile] I32, mask [n_cols, QSA_FA_TILE_Q, 1, n_tile] F16
++// rows  [n_cols, n_tile] I32 : live cells first, then -1 padding
++// keep  [n_cols, n_tile] U8  : per column bit per query of the tile
++// kvmax [n_tile]         I32 : columns to walk (live rounded up to 256)
++//
++// Column layout of a tile (TQ == tile_q, kpool == pool size, n_tail == kpool - 1):
++//   [0, nu*kpool)                       cell j of union slot u is at u*kpool + j
++//   [nu*kpool, nu*kpool + TQ*n_tail)    tails, slot major: the owner query is (c & (TQ-1))
++//   [.., n_cols)                        padding: row -1, no keep bit
+ template <int TQ>
+ static __global__ void qsa_expand_kernel(
+         const int32_t * __restrict__ qsa,
+         const int32_t * __restrict__ pools,
+         int32_t       * __restrict__ rows,
+-        half          * __restrict__ mask,
++        uint8_t       * __restrict__ keep,
++        int32_t       * __restrict__ kvmax,
+         const int qsa_s, const int n_pool, const int kpool, const int u_max,
+-        const int n_words, const int n_kv, const int ncols) {
++        const int n_words, const int n_kv, const int ncols, const int n_tail) {
+     const int t   = blockIdx.x;
+     const int tid = threadIdx.x;
+ 
+@@ -40,14 +47,12 @@ static __global__ void qsa_expand_kernel(
+     const int32_t * qm   = base + 1 + u_max;
+     const int32_t * tail = qm + TQ*n_words;
+ 
+-    const int n_tail   = kpool - 1;
+-    const int union_c  = u_max*kpool;
+-
+-    const half neg_inf = qsa_fa_neg_inf();
++    const int union_c = nu*kpool;
++    const int live    = union_c + TQ*n_tail;
+ 
+     for (int c = tid; c < ncols; c += blockDim.x) {
+-        int      row  = -1;
+-        uint32_t keep = 0;
++        int32_t row = -1;
++        uint8_t bits = 0;
+ 
+         if (c < union_c) {
+             const int u = c / kpool;
+@@ -58,36 +63,35 @@ static __global__ void qsa_expand_kernel(
+                     const int cell = pools[j + p*kpool];
+                     if (cell >= 0 && cell < n_kv) {
+                         row = cell;
++                        for (int q = 0; q < TQ; ++q) {
++                            bits |= (uint8_t) (((qm[q*n_words + (u >> 5)] >> (u & 31)) & 1u) << q);
++                        }
+                     }
+                 }
+             }
+-            if (row >= 0) {
+-                for (int q = 0; q < TQ; ++q) {
+-                    const uint32_t bit = (uint32_t) (qm[q*n_words + (u >> 5)] >> (u & 31)) & 1u;
+-                    keep |= bit << q;
+-                }
+-            }
+-        } else if (c < union_c + TQ*n_tail) {
++        } else if (c < live) {
+             const int r = c - union_c;
+-            const int q = r / n_tail;
+-            const int j = r - q*n_tail;
++            const int q = r & (TQ - 1);
++            const int j = r >> (TQ == 8 ? 3 : 2);
+             const int cell = tail[q*n_tail + j];
+             if (cell >= 0 && cell < n_kv) {
+                 row  = cell;
+-                keep = 1u << q;
++                bits = (uint8_t) (1u << q);
+             }
+         }
+ 
+         rows[t*ncols + c] = row;
++        keep[t*ncols + c] = bits;
++    }
+ 
+-        half * m = mask + int64_t(t)*ncols*TQ + c;
+-        for (int q = 0; q < TQ; ++q) {
+-            m[q*ncols] = (keep & (1u << q)) ? __float2half(0.0f) : neg_inf;
+-        }
++    if (tid == 0) {
++        const int b = (live + 255)/256*256;
++        kvmax[t] = b < ncols ? b : ncols;
+     }
+ }
+ 
+-static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++template <int TQ>
++static void ggml_cuda_flash_attn_ext_qsa_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * q     = dst->src[0];
+     const ggml_tensor * k     = dst->src[1];
+     const ggml_tensor * v     = dst->src[2];
+@@ -104,7 +108,7 @@ static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx,
+     const int64_t kpool   = ggml_get_op_params_i32(dst, 1);
+     const int64_t n_kv    = ggml_get_op_params_i32(dst, 4);
+ 
+-    GGML_ASSERT(tile_q == QSA_FA_TILE_Q);
++    GGML_ASSERT(tile_q == TQ);
+     GGML_ASSERT(q->ne[3] == 1);
+     GGML_ASSERT(T % tile_q == 0);
+     GGML_ASSERT(DKQ == 256 && k->ne[0] == 256 && v->ne[0] == 256);
+@@ -112,32 +116,36 @@ static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx,
+     GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
+     GGML_ASSERT(qsa->type == GGML_TYPE_I32 && pools->type == GGML_TYPE_I32);
+ 
++    const int64_t n_tail = kpool - 1;
++    const int64_t n_word = (u_max + 31)/32;
+     const int64_t n_tile = qsa->ne[1];
+     GGML_ASSERT(n_tile*tile_q == T);
+     GGML_ASSERT(pools->ne[0] == kpool);
+     GGML_ASSERT((int64_t) qsa->ne[0] == GGML_QSA_UNION_WORDS(u_max, tile_q, kpool));
+ 
+-    // the widest union the 4-query tile can select, padded so the per-tile list length
+-    // scan and the GQA fast path of the MMA kernel apply (FATTN_KQ_STRIDE == 256)
+-    const int64_t n_cols_raw = u_max*kpool + tile_q*(kpool - 1);
++    // the widest union a tile can select, padded so the per-tile list length scan and the
++    // GQA fast path of the MMA kernel apply (FATTN_KQ_STRIDE == 256)
++    const int64_t n_cols_raw = u_max*kpool + tile_q*n_tail;
+     const int64_t n_cols     = (n_cols_raw + 255)/256*256;
+ 
+     ggml_cuda_pool & pool = ctx.pool();
+-    ggml_cuda_pool_alloc<int32_t> rows(pool, (size_t) n_cols*n_tile);
+-    ggml_cuda_pool_alloc<half>    mask(pool, (size_t) n_cols*tile_q*n_tile);
++    ggml_cuda_pool_alloc<int32_t> rows  (pool, (size_t) n_cols*n_tile);
++    ggml_cuda_pool_alloc<uint8_t> keep  (pool, (size_t) n_cols*n_tile);
++    ggml_cuda_pool_alloc<int32_t> kvmax (pool, (size_t) n_tile);
+ 
+     {
+         const dim3 block_dim(256, 1, 1);
+         const dim3 grid_dim((unsigned) n_tile, 1, 1);
+         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dim, block_dim, 0, ctx.stream());
+-        ggml_cuda_kernel_launch(qsa_expand_kernel<QSA_FA_TILE_Q>, lp,
++        ggml_cuda_kernel_launch(qsa_expand_kernel<TQ>, lp,
+             (const int32_t *) qsa->data,
+             (const int32_t *) pools->data,
+             rows.ptr,
+-            mask.ptr,
++            keep.ptr,
++            kvmax.ptr,
+             (int) (qsa->nb[1]/sizeof(int32_t)),
+             (int) pools->ne[1], (int) kpool, (int) u_max,
+-            (int) ((u_max + 31)/32), (int) n_kv, (int) n_cols);
++            (int) n_word, (int) n_kv, (int) n_cols, (int) n_tail);
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+@@ -145,19 +153,21 @@ static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx,
+     ggml_tensor K = *k;
+     ggml_tensor V = *v;
+ 
+-    // Q is laid out as [D, T, H, 1] (post permute), the tile view is [D, 4, H, n_tile]
++    // Q is laid out as [D, T, H, 1] (post permute), the tile view is [D, TQ, H, n_tile].
++    // ne[3] therefore carries the tile index, which is the "sequence" the FA kernel walks.
+     ggml_tensor Q = {};
+     Q.type = GGML_TYPE_F32;
+     Q.ne[0] = DKQ; Q.ne[1] = tile_q; Q.ne[2] = H; Q.ne[3] = n_tile;
+     Q.nb[0] = sizeof(float); Q.nb[1] = q->nb[1]; Q.nb[2] = q->nb[2]; Q.nb[3] = tile_q*q->nb[1];
+     Q.data = q->data;
+ 
++    // M carries the keep map: one byte per column, tile blocks laid out consecutively. The FA
++    // launcher derives mask_h from nb[3], so the MMA tile sees the bytes of its own tile.
+     ggml_tensor M = {};
+-    M.type = GGML_TYPE_F16;
+-    M.ne[0] = n_cols; M.ne[1] = tile_q; M.ne[2] = 1; M.ne[3] = n_tile;
+-    M.nb[0] = sizeof(half); M.nb[1] = sizeof(half)*n_cols; M.nb[2] = sizeof(half)*n_cols*tile_q;
+-    M.nb[3] = sizeof(half)*n_cols*tile_q;
+-    M.data = mask.ptr;
++    M.type = GGML_TYPE_F16; // type tag only, the payload is the u8 keep map
++    M.ne[0] = 1; M.ne[1] = 1; M.ne[2] = 1; M.ne[3] = n_tile;
++    M.nb[0] = 1; M.nb[1] = 1; M.nb[2] = 1; M.nb[3] = n_cols;
++    M.data = keep.ptr;
+ 
+     ggml_tensor R = {};
+     R.type = GGML_TYPE_I32;
+@@ -167,7 +177,7 @@ static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx,
+     R.data = rows.ptr;
+ 
+     // the output keeps the dense FA layout [D, H, T, 1]: the kernel writes it with
+-    // the tile view [D, 4, H, n_tile] (token stride D*H, head stride D)
++    // the tile view [D, TQ, H, n_tile] (token stride D*H, head stride D)
+     ggml_tensor KQV = {};
+     KQV.type = GGML_TYPE_F32;
+     KQV.ne[0] = DKQ; KQV.ne[1] = tile_q; KQV.ne[2] = H; KQV.ne[3] = n_tile;
+@@ -188,9 +198,16 @@ static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx,
+     KQV.src[4] = nullptr;
+     KQV.src[5] = &R;
+ 
+-    ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, QSA_FA_TILE_Q, 8, GGML_TYPE_F16, GGML_TYPE_F16, false, true>(ctx, &KQV);
++    ggml_cuda_flash_attn_ext_mma_f16_case_qsa<256, 256, TQ, 8, GGML_TYPE_F16, GGML_TYPE_F16, false, true>
++        (ctx, &KQV, kvmax.ptr);
+ }
+ 
+ void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    ggml_cuda_flash_attn_ext_qsa_launch(ctx, dst);
++    const int32_t tile_q = ggml_get_op_params_i32(dst, 3);
++    if (tile_q == 8) {
++        ggml_cuda_flash_attn_ext_qsa_impl<8>(ctx, dst);
++    } else {
++        GGML_ASSERT(tile_q == 4);
++        ggml_cuda_flash_attn_ext_qsa_impl<4>(ctx, dst);
++    }
+ }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 2f7fe29..0a93fc2 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5783,12 +5783,12 @@ struct ggml_tensor * ggml_flash_attn_ext_qsa(
+     GGML_ASSERT(qsa->type == GGML_TYPE_I32 && pools->type == GGML_TYPE_I32);
+     GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
+     GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0]);
+-    GGML_ASSERT(q->ne[1] % 4 == 0 && qsa->ne[1]*4 == q->ne[1]);
+     GGML_ASSERT(pools->ne[1] > 0 && pools->ne[0] > 2);
+ 
+     const int32_t tile_q = ggml_get_op_params_i32(qsa, 0);
+     const int32_t u_max  = ggml_get_op_params_i32(qsa, 1);
+-    GGML_ASSERT(tile_q == 4);
++    GGML_ASSERT(tile_q == 4 || tile_q == 8);
++    GGML_ASSERT(q->ne[1] % tile_q == 0 && (int64_t) qsa->ne[1]*tile_q == q->ne[1]);
+     GGML_ASSERT((int64_t) qsa->ne[0] == GGML_QSA_UNION_WORDS(u_max, tile_q, pools->ne[0]));
+ 
+     // permute(0, 2, 1, 3), as ggml_flash_attn_ext
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 70af712..045b9f5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1023,11 +1023,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // Phase 2b: the sparse FA kernel consumes the union, so the dense [n_kv, n_tokens] mask is never
+     // built. The op requires a single stream, f16 K/V and a tile-aligned ubatch; anything else keeps
+     // the dense path below.
++    // Phase 2b union tile width: 4 queries per tile (default) or 8 (LLAMA_QWEN4_QSA_TILE_Q=8).
++    // A wider tile unions ~1.3x more cells but reuses every gathered K/V row for twice as many
++    // queries, which is the win when the sparse kernel is K/V bandwidth bound at 32K-64K.
++    int tile_q = 4;
++    {
++        const char * env = getenv("LLAMA_QWEN4_QSA_TILE_Q");
++        if (env != nullptr && atoi(env) == 8) {
++            tile_q = 8;
++        }
++    }
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+-        inp_kpool->n_kv >= 16384 && n_tokens >= 4 && n_tokens % 4 == 0;
++        inp_kpool->n_kv >= 16384 && n_tokens >= tile_q && n_tokens % tile_q == 0;
+     if (qsa_sparse) {
+         ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
+-                inp_kpool->tail_idxs, 4, 0);
++                inp_kpool->tail_idxs, tile_q, 0);
+         cb(qsa_union, "qsa_union", il);
+         *qsa_out = qsa_union;
+         return nullptr;
+-- 
+2.43.0
+

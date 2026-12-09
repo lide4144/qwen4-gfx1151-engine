@@ -1,0 +1,934 @@
+From e28cb03e9b0e7066b50dfe4d1891efde3539f20b Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 21:09:38 -0800
+Subject: [PATCH 40/42] ggml-cuda: QSA sparse from 2048 + MALL-chunked indexer
+ (8K +2.8%, 16K +1.5%; gate 31/32)
+
+---
+ docs/gufo-port-report.md          | 248 ++++++++++++++++++++++++++++++
+ ggml/include/ggml.h               |  16 +-
+ ggml/src/ggml-cuda/fattn-qsa.cu   |  24 ++-
+ ggml/src/ggml-cuda/qsa-indexer.cu | 128 ++++++++++-----
+ ggml/src/ggml.c                   |  14 +-
+ src/models/models.h               |   1 +
+ src/models/qwen4exp.cpp           |  27 +++-
+ tests/test-qsa-fa.cpp             |  25 ++-
+ tests/test-qsa-indexer.cpp        |  26 +++-
+ 9 files changed, 447 insertions(+), 62 deletions(-)
+
+diff --git a/docs/gufo-port-report.md b/docs/gufo-port-report.md
+index 8a0373c..85e1f8d 100644
+--- a/docs/gufo-port-report.md
++++ b/docs/gufo-port-report.md
+@@ -203,3 +203,251 @@ Artifacts on the box: `/tmp/prof-head` (HEAD kernel trace), `/tmp/prof-epi`,
+ `/tmp/prof-ab-{0,1}`, `/tmp/abba_epi{,2}.csv`, `/tmp/head-bin`,
+ `/tmp/quality-epi.json`. Gufo reference is `gufo-ref/` (v0.40.0, `37f2000`),
+ untouched.
++
++---
++
++# Port #2 — gufo `WmmaCausalAttentionKernel` (sparse QSA at dense cost)
++
++Date: 2026-12-08. Same box, ROCm 10.1, fork HEAD `8a7da66` (`v2.2`).
++Source: `gufo-ref/src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp:4314-5098`
++(`WmmaCausalAttentionKernel<4, 16, true, 16>`) and `LaunchWmmaCausalAttention<16>`
++at ~10158. MIT attribution added to `NOTICE`; the adapted code lives in
++`ggml/src/ggml-cuda/fattn-qsa.cu`.
++
++## What changed
++
++* New backend mode `ggml_flash_attn_ext_qsa_bits` (op param 5 = 1) on
++  `GGML_OP_FLASH_ATTN_EXT_QSA`: the selection is a per-query block bitmask
++  (`ggml_qsa_mask`, a tiny `top_k -> uint32[mask_words, T]` kernel) plus an
++  optional pre-sigmoid gate, and `start_pos`.
++* Kernel: 4 queries x 8 GQA heads = 32 rows (2 WMMA row blocks, no padding),
++  kKeys = 16 (4 selection blocks), in-kernel LDS union of the 4 queries'
++  selections (`block id | members << 28`, 4-bit membership), direct KV
++  addressing `key_position = blk*4 + r%4`, two-level software pipeline (K/V in
++  separate LDS buffers, prefetch j+1/j+2 behind S/PV), block-level single-bit
++  mask test, per-tile live count (no 256-column `kvmax` padding), fused sigmoid
++  gate epilogue. This removes `QSA_UNION` + `qsa_expand` + the `rows[]`/`keep[]`
++  double indirection + the `nstages=0` gap on the sparse path.
++* Fallback: the old union path stays for multi-sequence / fragmented KV,
++  non-f16 KV, `n_tokens % 4 != 0`, or `LLAMA_QWEN4_QSA_WMMA=0`. The fast path is
++  gated on `llama_memory_hybrid_idx_context::kpool_ubatch_identity()` (one
++  unfragmented sequence whose cells equal their positions).
++
++## Results (ABBA x2, r=2, 4 samples per variant, temp-gated, same binary)
++
++| prompt | legacy | WMMA | delta |
++|---|---:|---:|---:|
++| pp8192  | 1964.7 | 1984.9 | +1.0 % |
++| pp16384 | 1858.5 | 2000.4 | +7.6 % |
++| pp32768 | 1753.6 | 1944.2 | +10.9 % |
++| pp65536 | 1656.7 | 1875.1 | +13.2 % |
++
++8K -> 64K attenuation: **-15.7 % -> -5.5 %**. The box was ~7 % slower than the
++clean `2109/1906/1797/1686` set that day; the legacy arm tracks the pristine
++numbers within noise, so read the within-session deltas. 8K is +1 % instead of
+++2-4 % because the 2048-token sparse threshold (port item P2) is not done yet.
++
++Microbench (`tests/test-qsa-fa --impl legacy|bits --iters N`, 64K context, 64
++queries, 512 picks/query): 1.415 ms -> 0.980 ms per call (-31 %), parity vs the
++dense mask max|d| 5.0e-4 / rel-L2 3.6e-3 (legacy 5.3e-4 / 3.7e-3).
++
++## Quality
++
++* `test-qsa-fa` (dense parity, `--shuffle`, `--dead-query`, 64K) and
++  `test-qsa-indexer` (0/64 rows differ) pass; `test-backend-ops` QSA ops 14/14.
++* PPL: 32K en 6.8203 -> 6.8138 (-0.10 %), zh 11.7713 -> 11.7981 (+0.23 %,
++  accumulation order only, deterministic); 64K en 6.0732 -> 6.0742 (+0.02 %).
++* 32-case gate (f16 KV, `-ub 512`, `-c 131072`): 31/32 with needle 4/4 vs 29/32
++  for the legacy path on the same harness (shared json/string_array failure is
++  environment; legacy additionally hit the known tools/file_limit flake).
++* AR decode unchanged (ABBA 42.9/43.1 vs 42.7/43.4).
++
++## Remaining
++
++P2 (sparse threshold 2048 with a per-query dense/sparse split inside a chunk,
++expected 8K +2-5 %), P1 (20 MiB MALL select-chunking in the fused indexer and
++emitting the bitmask there), a `pools[]` lookup fallback inside the kernel for
++fragmented slots, and an MTP decode smoke test.
++
++Reproduce:
++```
++cd llama.cpp/build-hip/bin
++./test-qsa-fa --n-kv 65536 --n-tokens 64 --u-max 2048 --impl legacy --iters 10
++./test-qsa-fa --n-kv 65536 --n-tokens 64 --u-max 2048 --impl bits   --iters 10
++LLAMA_QWEN4_QSA_WMMA=0/1 ./llama-bench -m ../Qwen4-35B-A3B-Q4_K_M.gguf \
++  -p 8192,16384,32768,65536 -n 0 -r 2 -ngl 999 -t 8 -b 8192 -ub 1536 -fa on
++```
++
++---
++
++# Port #3 — P2 sparse threshold 2048 and P1 MALL select-chunking
++
++Date: 2026-12-08. HEAD `86d2d60` (`v2.3-qsa-wmma`), ROCm 10.1, gfx1151.
++All changes are **uncommitted**. Follows the `Remaining` list of Port #2:
++P2 = start sparse attention at `start_pos + n > indexer_top_k (2048)` with a
++per-query dense/sparse split inside a chunk; P1 = keep the fused indexer/top-k
++score buffer inside the 32 MB MALL by chunking.
++
++## 1. What changed
++
++| file | change |
++|---|---|
++| `ggml/include/ggml.h`, `ggml/src/ggml.c` | `ggml_qsa_indexer_topk(..., start_pos, kpool)` (causal bound for the chunked scratch, params 0/1); `ggml_flash_attn_ext_qsa_bits(..., start_pos, dense_until)` (param 6 = leading dense query rows) |
++| `ggml/src/ggml-cuda/qsa-indexer.cu` | outer `select_chunk` loop over query rows; per-chunk causal pool bound; `qsa_topk_kernel` scans `[0, n_scan)` with a separate row stride; scratch sized for the widest chunk (≤ 21 MiB) instead of `n_pool*n_batch` (100 MiB at 64K) |
++| `ggml/src/ggml-cuda/fattn-qsa.cu` | `qsa_wmma_kernel` takes `dense_tokens`: a 4-query tile entirely below the threshold marks every visible block as selected (dense causal tile) instead of reading the top-k bitmask |
++| `src/models/models.h`, `src/models/qwen4exp.cpp` | sparse gate `start_pos + n_tokens > indexer_top_k` + single KV stream; compute `qsa_dense_until = clamp(indexer_top_k - start_pos, 0, n_tokens)`; pass `start_pos` to the fused indexer only when the cache identity holds, `kpool` always |
++| `tests/test-qsa-fa.cpp` | `--dense-rows N`: dense reference rows + split parity |
++| `tests/test-qsa-indexer.cpp` | `--causal`: positions consistent with the live prefix, exercises the per-chunk bound |
++
++### P2 — model-native sparse threshold
++
++Gufo starts sparse attention when `start_pos + n > indexer_top_k` and splits
++*within* a chunk. We now do the same:
++
++* the whole-ubatch gate moved from `n_kv >= 8192` to
++  `start_pos + n_tokens > indexer_top_k (2048)`. Ub batches whose context ends at
++  or before 2048 keep the previous dense-mask path byte for byte, so the first
++  2048 positions of a prompt still take today's exact code path (with the
++  default `-ub 1536` that is the whole first ubatch, positions 0..1535);
++* an ubatch that straddles 2048 runs the sparse WMMA kernel with
++  `dense_until = 2048 - start_pos`. Tiles whose four queries are all below the
++  threshold use dense causal tiles (all visible blocks, no bitmask test); the
++  rest use the top-k block selection. The boundary tile (only possible when
++  `start_pos % 4 != 0`) stays sparse; its rows below the threshold still select
++  every visible block because their top-k is a superset of the visible pools, so
++  the result is unchanged.
++* the fused indexer scores only the pools at or before the chunk's last position
++  when the cache identity holds (cell == position); otherwise it keeps the full
++  range, exactly as before.
++* the gate also requires `llama_memory_hybrid_idx_context::get_n_stream() == 1`.
++  The sparse WMMA and union kernels address one unfragmented KV stream and both
++  assert `k->ne[3] == 1`; lowering the threshold exposed a latent crash on
++  multi-stream contexts (e.g. `llama-perplexity -c 2048` with `n_seq=2`). Those
++  contexts now keep the dense-mask path, which is also the old behaviour for
++  context > 8192.
++
++### P1 — score scratch inside the MALL
++
++`ggml_cuda_qsa_indexer_topk` used to allocate `n_pool*n_batch*n_stream` floats:
++at 64K `16384*1536*4 B = 100.7 MiB`, 3.1x the 32 MB MALL. It now walks
++`select_chunk = min(512, 5M / max_blocks)` query rows at a time
++(`max_blocks = align_up(n_pool, 64)`, the aligned live block count), with the
++scratch sized for the widest chunk:
++
++| context | n_pool | select_chunk | scratch |
++|---:|---:|---:|---:|
++| 8K | 2048 | 512 | 4.2 MiB |
++| 32K | 8192 | 512 | 16.8 MiB |
++| 64K | 16384 | 320 | 21.0 MiB |
++| 128K | 32768 | 160 | 21.0 MiB |
++
++Each chunk passes its causal upper bound in pool units,
++`n_scan = min(n_pool, (start_pos + q1 - 1)/kpool + 1)`, so neither the score
++kernel nor the top-k histogram touches pools that are in the future for every
++query of the chunk. The top-k kernel keeps the same bit-exact total order and
++only changes the row stride/scan length. The compact block bitmask is still
++emitted by `ggml_qsa_mask`; the profile puts that kernel at 40 ms per 64K run
++(0.12 % of kernel time), so fusing it into the indexer was not worth the extra
++op/output plumbing in this pass.
++
++## 2. Validation
++
++Unit tests (same binary, `build-hip/bin`, ROCm0):
++
++* `test-qsa-indexer` — `0/n` rows differ in every case: 4096/64, **16384/512**
++  (two chunks: 320 + 192), `--causal` (chunk bound active), `--ties`,
++  `--degenerate` (LDS overflow fallback). The 0-diff result is the real-prompt
++  selection parity evidence: chunking and the causal bound select exactly the
++  same pool sets as the one-shot op.
++* `test-qsa-fa` `--impl bits` vs the dense-mask FlashAttention reference:
++  4K max|d| 9.7e-5 / rel-L2 1.2e-3, 8K 1.06e-4 / 1.4e-3, 64K 5.0e-4 / 3.6e-3;
++  `--shuffle` and `--dead-query` on the legacy union path 1.4e-4 / 1.5e-4.
++  New split cases: `--n-kv 4096 --n-tokens 2048 --dense-rows 2048` (all rows
++  dense) 9.2e-4 / 5.3e-3; `--n-kv 4096 --n-tokens 2560 --dense-rows 512`
++  (straddling ubatch) 8.1e-4 / 4.2e-3. Without the dense flag the same split
++  case only differs by the same f16 accumulation noise (8.1e-4), confirming the
++  split does not change the selected set for the leading rows.
++* `test-backend-ops -o FLASH_ATTN_EXT_QSA`: 5/5 OK (includes the mode-1 bits
++  path); `QSA_UNION`, `QSA_INDEXER_TOPK` covered by the dedicated tests above
++  (the generic harness has no case for the fused indexer).
++
++## 3. Speed (counterbalanced ABBA vs pristine v2.3 snapshot)
++
++Pristine and patched are the same tree at `86d2d60`, snapshotted to
++`/tmp/pristine-bin` and `/tmp/patched-bin`; one GPU job at a time, cooldown to
++< 56 °C before every leg, `llama-bench -b 8192 -ub 1536 -t 8 -ngl 999 -fa on
++-p 8192,16384,32768,65536 -n 0 -r 2`, order A B B A, medians of 4 samples per
++arm. GPU edge 45–71 °C at leg boundaries (the 64K prompt peaks near 90 °C, no
++throttle).
++
++| pp | pristine (tok/s) | patched (tok/s) | delta |
++|---:|---:|---:|---:|
++| 8192  | 2108.5, 2085.9 | 2152.6, 2155.2 | **+2.70 %** |
++| 16384 | 2037.0, 2038.5 | 2061.5, 2073.0 | **+1.45 %** |
++| 32768 | 2018.2, 2003.6 | 2006.6, 2006.3 | -0.22 % |
++| 65536 | 1942.4, 1953.6 | 1947.4, 1947.4 | -0.03 % |
++
++A first identical ABBA (before the final pool-unit fix) gave +2.54/+1.03/+0.96/
+++0.08 %, so 8K–16K are stable, 32K–64K are inside run-to-run noise of the box.
++A third ABBA on the final binary (after the `get_n_stream() == 1` guard, 8K/64K
++only) gives 8K 2092.6/2085.0 -> 2159.2/2135.6 = **+2.81 %** and 64K
++1925.0/1952.0 -> 1939.4/1953.2 = **+0.40 %**; the guard is a no-op for these
++single-stream runs (profiling confirms `qsa_wmma_kernel` and the fused indexer
++still run at 8K).
++
++**Where the 32K/64K targets went.** The 8K–16K gain is P2: those runs spend most
++of their ubatches with `context_end` in (2048, 8192), which the old `n_kv >=
++8192` gate sent to the dense-mask path. The gain tracks the share of such
++ubatches, and at 32K/64K that share is 5/22 and 5/43, so P2 contributes ~+0.4 %
++and ~+0.2 % at most. P1 cannot add the expected +1–2 % / +2–3 % because the
++indexer score kernel is already FP32-FMA bound, not scratch-bandwidth bound:
++`rocprofv3` shows `qsa_indexer_scores_kernel` at ~0.9 s per 64K pass, i.e.
++~3.7 TFMA/s against the box's ~3.2–3.7 TFMA/s FP32 ceiling, and the chunked
++scratch round trip overlaps with that compute. The top-k itself is 220 ms per
++64K pass (0.65 %), and chunking shaved only ~6 % off it. The remaining 64K
++headroom is the tensor-core indexer estimated in the Phase 2d report (~-0.5 s
++per 64K pass), which is an L-effort change with a statistical selection-parity
++gate, not part of P1.
++
++Memory-wise P1 does what it was asked to do: the 100.7 MiB one-shot buffer is
++now 21.0 MiB (≤ 5M floats) at 64K and 128K, and the fused op is still
++bit-exact.
++
++## 4. Quality
++
++PPL, pristine v2.3 vs patched, same binary harness
++(`llama-perplexity -fa on -b 4096 -ub 1536`, deterministic):
++
++| corpus | ctx | pristine | patched | delta |
++|---|---:|---:|---:|---:|
++| WikiText-2 en | 32768 | 6.8857 +/- 0.09740 | 6.8912 +/- 0.09755 | **+0.080 %** |
++| zh articles | 32768 | 12.8367 +/- 0.22000 | 12.8393 +/- 0.21994 | **+0.020 %** |
++| WikiText-2 en | 65536 | 6.0742 +/- 0.05883 | 6.0686 +/- 0.05874 | **-0.092 %** |
++| zh articles (2x concat, 64K needs >131k tokens) | 65536 | 12.5107 +/- 0.15135 | 12.5127 +/- 0.15130 | **+0.016 %** |
++
++All four are inside the +/-0.1 % bar; the 32K en / 64K en deltas are the f16
++WMMA vs dense-mask accumulation order, not a selection change (the fused
++indexer is 0-diff and PPL did not move at 2048-context, see below).
++
++32-case gate (`quality/run_quality.py`, `llama-server -c 131072` f16 KV,
++`-b 2048 -ub 512 -fa on`, one server at a time, cooldown to <60 °C between runs):
++
++| arm | tools | json | code | needle | total |
++|---|---:|---:|---:|---:|---:|
++| pristine v2.3 | 12/12 | 7/8 | 8/8 | 4/4 | **31/32** |
++| patched, pre-guard run 1 | 11/12 | 7/8 | 8/8 | 4/4 | 30/32 |
++| patched, pre-guard run 2 | 12/12 | 7/8 | 8/8 | 4/4 | **31/32** |
++| patched, final binary | 12/12 | 7/8 | 8/8 | 4/4 | **31/32** |
++
++The only recurring failure is `json/string_array`, which also fails on the
++pristine build on the same harness (known knife-edge case). The run-1
++`tools/file_limit` failure is the known non-deterministic flake (it flipped
++between 11/12 and 12/12 on the same binary in the v2.3 campaign); it went 12/12
++on the repeat. Needle is 4/4 in every run.
++
++Short-context identity: `llama-perplexity -c 2048 --chunks 4` (n_seq=2) gives
++PPL 7.0195 +/- 0.28530 on **both** builds, bit-identical, i.e. everything at or
++below the 2048 threshold still runs the old code path. Decode smoke
++(`-n 64 -d 8192`, single token/ubatch, so the sparse gate never opens):
++pristine 40.0 tok/s, patched 39.6 tok/s (single r=2 sample, decode path
++identical).
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index d257f28..0abf8d1 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2419,6 +2419,11 @@ extern "C" {
+     //
+     // start_pos is the position of the first query; it must be the KV cell index of
+     // that query (single sequence, unfragmented cache). res: like ggml_flash_attn_ext.
++    //
++    // dense_until: the first dense_until query rows of this ubatch (positions
++    // start_pos + i < indexer_top_k) run as dense causal attention (every visible
++    // block), the rest use the sparse block selection in mask. This reproduces the
++    // model-native sparse threshold without a second op call.
+     GGML_API struct ggml_tensor * ggml_flash_attn_ext_qsa_bits(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * q,
+@@ -2427,7 +2432,8 @@ extern "C" {
+             struct ggml_tensor  * mask,
+             struct ggml_tensor  * gate,
+             float                 scale,
+-            int32_t               start_pos);
++            int32_t               start_pos,
++            int32_t               dense_until);
+ 
+     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
+             const struct ggml_tensor * a);
+@@ -2664,13 +2670,19 @@ extern "C" {
+     // mask:    [n_pool,     n_batch,    1,       ne3     ] f16, -inf = invisible
+     // res:     [n_top,      n_batch,    1,       n_stream] i32, pool ids, -1 padded, unordered
+     //
++    // start_pos >= 0 means query row i sits at KV cell start_pos + i and kpool is
++    // the number of cells per scored pool, so each chunk only scores the pools at
++    // or before its last causal position. This keeps the scratch inside the 32 MB
++    // MALL; start_pos < 0 keeps the whole pool range.
+     GGML_API struct ggml_tensor * ggml_qsa_indexer_topk(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * q,
+             struct ggml_tensor  * k,
+             struct ggml_tensor  * weights,
+             struct ggml_tensor  * mask,
+-            int64_t               n_top);
++            int64_t               n_top,
++            int32_t               start_pos,
++            int32_t               kpool);
+ 
+     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
+     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
+index 80d6f67..bea3b56 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa.cu
+@@ -1,6 +1,8 @@
+ #include "fattn-qsa.cuh"
+ #include "fattn-mma-f16.cuh"
+ 
++#include <algorithm>
++
+ // Sparse QSA FlashAttention block: tile_q-query tile x KV head.
+ //
+ // GGML_OP_FLASH_ATTN_EXT_QSA consumes the device-side union of Phase 2a
+@@ -236,6 +238,11 @@ void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tenso
+ //             bit; the kernel clips them in.
+ //   gate      [D*H, T] f32, optional: the output is multiplied by
+ //             sigmoid(gate) in the epilogue.
++//   dense_tokens: the first dense_tokens query rows (positions
++//             start_pos + i < indexer_top_k) take dense causal tiles: every
++//             visible block counts as selected, so the sparse gate at
++//             indexer_top_k reproduces the model-native dense attention for the
++//             first 2048 positions while later rows use the block selection.
+ //
+ // Four queries x 8 GQA heads fill 32 rows (2 WMMA row blocks, no padding).
+ // Their block selections are unioned in LDS as (block id | members << 28), so
+@@ -325,7 +332,7 @@ __launch_bounds__(QSA_WMMA_THREADS, 2) __global__ void qsa_wmma_kernel(
+         uint32_t kv_token_stride, uint32_t kv_head_stride,
+         uint32_t out_token_stride, uint32_t out_head_stride,
+         uint32_t gate_token_stride, uint32_t gate_head_stride,
+-        float scale) {
++        uint32_t dense_tokens, float scale) {
+     constexpr uint32_t ratio   = QSA_WMMA_RATIO;
+     constexpr uint32_t gqa     = QSA_WMMA_QUERY_HEADS / QSA_WMMA_KV_HEADS;
+     constexpr uint32_t kRows   = QSA_WMMA_PACKED_Q * gqa;   // 32
+@@ -418,6 +425,12 @@ __launch_bounds__(QSA_WMMA_THREADS, 2) __global__ void qsa_wmma_kernel(
+     const unsigned word_count   = (n_blocks + 31) / 32;
+     const bool words_in_lds     = word_count <= kListCapacity;
+     const unsigned live_rows    = min<uint32_t>(QSA_WMMA_PACKED_Q, n_tokens - query_start);
++    // Gufo dense/sparse split: a tile entirely below indexer_top_k is dense, so
++    // its block mask is "all visible blocks" instead of the indexer selection.
++    // The boundary tile (dense_tokens not a multiple of 4) stays sparse; its
++    // rows below the threshold still select every visible block, because a query
++    // with at most indexer_top_k visible cells sees all of them in the top-k.
++    const bool dense_tile       = query_start + QSA_WMMA_PACKED_Q <= dense_tokens;
+ 
+     const auto clip_word = [&](unsigned w, unsigned bits) {
+         if (w*32 >= tail_block) {
+@@ -457,7 +470,7 @@ __launch_bounds__(QSA_WMMA_THREADS, 2) __global__ void qsa_wmma_kernel(
+                     #pragma unroll
+                     for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
+                         if (r < live_rows) {
+-                            row_words[j][r] = mask[size_t(query_start + r)*mask_words + w];
++                            row_words[j][r] = dense_tile ? ~0u : mask[size_t(query_start + r)*mask_words + w];
+                             bits |= row_words[j][r];
+                         }
+                     }
+@@ -557,6 +570,9 @@ __launch_bounds__(QSA_WMMA_THREADS, 2) __global__ void qsa_wmma_kernel(
+         if (words_in_lds) {
+             return union_words[w];
+         }
++        if (dense_tile) {
++            return clip_word(w, ~0u);
++        }
+         unsigned bits = 0;
+         #pragma unroll
+         for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
+@@ -945,6 +961,7 @@ static void ggml_cuda_flash_attn_ext_qsa_bits_impl(ggml_backend_cuda_context & c
+     memcpy(&scale, dst->op_params, sizeof(float));
+     const int64_t n_kv      = ggml_get_op_params_i32(dst, 1);
+     const int64_t start_pos = ggml_get_op_params_i32(dst, 2);
++    const int64_t dense_until = ggml_get_op_params_i32(dst, 6);
+ 
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+     GGML_ASSERT(DKQ == 256 && k->ne[0] == 256 && v->ne[0] == 256);
+@@ -958,6 +975,7 @@ static void ggml_cuda_flash_attn_ext_qsa_bits_impl(ggml_backend_cuda_context & c
+     GGML_ASSERT((int64_t) m->ne[0]*128 >= start_pos + T);
+ 
+     const int64_t mask_words = m->ne[0];
++    const uint32_t dense_tokens = (uint32_t) std::max<int64_t>(0, std::min<int64_t>(dense_until, T));
+ 
+     const dim3 grid((unsigned) ((T + QSA_WMMA_PACKED_Q - 1) / QSA_WMMA_PACKED_Q), (unsigned) Hkv, 1);
+     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(
+@@ -977,7 +995,7 @@ static void ggml_cuda_flash_attn_ext_qsa_bits_impl(ggml_backend_cuda_context & c
+         (uint32_t) (dst->nb[2] / sizeof(float)), (uint32_t) (dst->nb[1] / sizeof(float)),
+         g != nullptr ? (uint32_t) (g->nb[1] / sizeof(float)) : 0u,
+         g != nullptr ? (uint32_t) (g->nb[0] * DKQ / sizeof(float)) : 0u,
+-        scale);
++        dense_tokens, scale);
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/qsa-indexer.cu b/ggml/src/ggml-cuda/qsa-indexer.cu
+index 71ba6a1..33c4765 100644
+--- a/ggml/src/ggml-cuda/qsa-indexer.cu
++++ b/ggml/src/ggml-cuda/qsa-indexer.cu
+@@ -1,5 +1,7 @@
+ #include "qsa-indexer.cuh"
+ 
++#include <algorithm>
++
+ // Fused QSA indexer + exact top-k.
+ //
+ // Two kernels, no score matrix in the ggml graph:
+@@ -287,13 +289,17 @@ static __device__ __forceinline__ unsigned qsa_topk_kth(
+     return prefix;
+ }
+ 
+-// one block per (token, stream) score row: scores[0 .. n_kv) -> n_top ints, -1 padded
++// one block per (token, stream) score row: scores[0 .. n_scan) -> n_top ints, -1 padded.
++// The scratch is a chunk of score rows with stride n_kv_stride; n_scan is the causal
++// upper bound of this chunk, so the histogram never touches future cells.
+ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+-        const float * __restrict__ scores,   // [n_kv, n_batch, n_stream]
++        const float * __restrict__ scores,   // [n_kv_stride, n_batch, n_stream] chunk view
+         const int     n_batch,
+-        const int     n_kv,
++        const int     n_kv_stride,
++        const int     n_scan,
+         const int     n_top,
+-        int * __restrict__ out) {            // [n_top, n_batch, 1, n_stream]
++        int * __restrict__ out,              // [n_top, n_batch_total, 1, n_stream] chunk view
++        const int     out_batch_stride) {
+     __shared__ unsigned big[QSA_TOPK_BINS];  // pass 1 histogram, then candidate keys/ids
+     __shared__ int      sel[1024];
+     __shared__ unsigned h256[256];
+@@ -305,8 +311,8 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+     const int tid = threadIdx.x;
+     const int t   = blockIdx.x;
+     const int s   = blockIdx.z;
+-    const float * row  = scores + ((size_t) s*n_batch + t)*n_kv;
+-    int         * orow = out    + ((size_t) s*n_batch + t)*n_top;
++    const float * row  = scores + ((size_t) s*n_batch + t)*n_kv_stride;
++    int         * orow = out    + ((size_t) s*out_batch_stride + t)*n_top;
+ 
+     for (int i = tid; i < QSA_TOPK_BINS; i += QSA_TOPK_THREADS) {
+         big[i] = 0;
+@@ -318,12 +324,12 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+ 
+     // pass 1: top-13-bit histogram over live scores only
+     int nl = 0;
+-    for (int b0 = tid; b0 < n_kv; b0 += QSA_TOPK_THREADS*8) {
++    for (int b0 = tid; b0 < n_scan; b0 += QSA_TOPK_THREADS*8) {
+         unsigned bits[8];
+         #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+             const int b = b0 + QSA_TOPK_THREADS*k;
+-            bits[k] = b < n_kv ? __float_as_uint(row[b]) : 0x80000000u;
++            bits[k] = b < n_scan ? __float_as_uint(row[b]) : 0x80000000u;
+         }
+         #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+@@ -355,7 +361,7 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+ 
+     if (ncand > QSA_TOPK_CAP) {
+         // pathological cluster: resolve the remaining 18 bits by streaming radix,
+-        // then emit serially (bounded by n_kv, only on this rare path)
++        // then emit serially (bounded by n_scan, only on this rare path)
+         unsigned prefix = T;
+         int kk  = K - cnt_gt;
+         int cgt = cnt_gt;
+@@ -368,7 +374,7 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+             const unsigned msk = (1u << wdt) - 1u;
+             h256[tid] = 0;
+             __syncthreads();
+-            for (int b = tid; b < n_kv; b += QSA_TOPK_THREADS) {
++            for (int b = tid; b < n_scan; b += QSA_TOPK_THREADS) {
+                 const unsigned bits = __float_as_uint(row[b]);
+                 if ((bits >> 31) == 0 && (p == 0 ? qsa_topk_bin(bits) : (bits >> (shift + wdt))) == prefix) {
+                     atomicAdd(&h256[(bits >> shift) & msk], 1u);
+@@ -384,13 +390,13 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+         if (tid == 0) {
+             const unsigned sstar = prefix;
+             int nsel = 0;
+-            for (int b = 0; b < n_kv && nsel < K; ++b) {
++            for (int b = 0; b < n_scan && nsel < K; ++b) {
+                 const unsigned bits = __float_as_uint(row[b]);
+                 if ((bits >> 31) == 0 && bits > sstar) {
+                     sel[nsel++] = b;
+                 }
+             }
+-            for (int b = 0; b < n_kv && nsel < K; ++b) {
++            for (int b = 0; b < n_scan && nsel < K; ++b) {
+                 const unsigned bits = __float_as_uint(row[b]);
+                 if ((bits >> 31) == 0 && bits == sstar) {
+                     sel[nsel++] = b;
+@@ -407,12 +413,12 @@ __global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
+     // pass 2: definite picks (bin > T) and candidates (bin == T)
+     unsigned * cbits = big;
+     int      * cid   = (int *) (big + QSA_TOPK_CAP);
+-    for (int b0 = tid; b0 < n_kv; b0 += QSA_TOPK_THREADS*8) {
++    for (int b0 = tid; b0 < n_scan; b0 += QSA_TOPK_THREADS*8) {
+         unsigned bits[8];
+         #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+             const int b = b0 + QSA_TOPK_THREADS*k;
+-            bits[k] = b < n_kv ? __float_as_uint(row[b]) : 0x80000000u;
++            bits[k] = b < n_scan ? __float_as_uint(row[b]) : 0x80000000u;
+         }
+         #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+@@ -519,35 +525,75 @@ void ggml_cuda_qsa_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const int n_kv     = (int) k->ne[2];
+     const int n_top    = (int) dst->ne[0];
+     const int nem3     = (int) m->ne[3];
++    const int start_pos = ggml_get_op_params_i32(dst, 0);   // < 0: no causal bound
++    const int kpool     = ggml_get_op_params_i32(dst, 1);
+     cudaStream_t stream = ctx.stream();
+ 
+-    // score scratch, reused from the caching pool (same pattern as top_k_radix)
+-    ggml_cuda_pool_alloc<float> scratch_alloc(ctx.pool(), (size_t) n_kv*n_batch*n_stream);
+-
+-    const dim3 grid1((n_kv + QSA_IX_K - 1)/QSA_IX_K, (n_batch + QSA_IX_Q - 1)/QSA_IX_Q, n_stream);
+-    const ggml_cuda_kernel_launch_params launch1(grid1, dim3(QSA_IX_THREADS, 1, 1), 0, stream);
+-    if (k->type == GGML_TYPE_F32) {
+-        ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<float>, launch1,
+-                (const float *) q->data, (const float *) k->data, (const float *) w->data, (const half *) m->data,
+-                scratch_alloc.get(), n_batch, n_kv, nem3,
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                (size_t) n_kv*sizeof(float), (size_t) n_kv*sizeof(float)*n_batch);
+-    } else {
+-        ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<half>, launch1,
+-                (const float *) q->data, (const half *) k->data, (const float *) w->data, (const half *) m->data,
+-                scratch_alloc.get(), n_batch, n_kv, nem3,
+-                q->nb[1], q->nb[2], q->nb[3],
+-                k->nb[2], k->nb[3],
+-                w->nb[1], w->nb[3],
+-                m->nb[1], m->nb[3],
+-                (size_t) n_kv*sizeof(float), (size_t) n_kv*sizeof(float)*n_batch);
++    // The one-shot score matrix was n_kv*n_batch floats (n_kv is the pool count: 100 MiB
++    // at 64K with ub 1536, 3x the 32 MB MALL). Walk a chunk of query rows at a time
++    // instead, with the scratch sized for the widest causal prefix of any chunk.
++    // 5M floats = 20 MB.
++    const int64_t max_blocks = ((int64_t) n_kv + QSA_IX_K - 1)/QSA_IX_K*QSA_IX_K;
++    int64_t select_chunk = max_blocks > 0
++        ? (int64_t) (5*1024*1024)/(max_blocks*std::max(1, n_stream)) : 512;
++    if (select_chunk > 512) {
++        select_chunk = 512;
++    }
++    select_chunk = (select_chunk/32)*32;   // keep the 64-query score tiles mostly full
++    if (select_chunk < 32) {
++        select_chunk = 32;
++    }
++    if (select_chunk > n_batch) {
++        select_chunk = n_batch;
+     }
+ 
+-    const dim3 grid2((unsigned) n_batch, 1, (unsigned) n_stream);
+-    ggml_cuda_kernel_launch(qsa_topk_kernel,
+-            ggml_cuda_kernel_launch_params(grid2, dim3(QSA_TOPK_THREADS, 1, 1), 0, stream),
+-            scratch_alloc.get(), n_batch, n_kv, n_top, (int *) dst->data);
++    ggml_cuda_pool_alloc<float> scratch_alloc(ctx.pool(),
++            (size_t) max_blocks*select_chunk*std::max(1, n_stream));
++
++    for (int q0 = 0; q0 < n_batch; q0 += (int) select_chunk) {
++        const int q1  = (int) std::min<int64_t>(n_batch, (int64_t) q0 + select_chunk);
++        const int nb  = q1 - q0;
++        // the causal prefix of this chunk: pools whose first cell is past the last
++        // query of the chunk cannot be picked by any row of it (their mask is -inf),
++        // so the scores and the top-k only walk [0, n_scan)
++        const int n_scan = start_pos >= 0
++            ? (int) std::min<int64_t>(n_kv, ((int64_t) start_pos + q1 - 1)/kpool + 1) : n_kv;
++        const int n_stride = (int) std::min<int64_t>(n_kv,
++                ((int64_t) n_scan + QSA_IX_K - 1)/QSA_IX_K*QSA_IX_K);
++
++        const char * q_off = (const char *) q->data + (size_t) q0*q->nb[2];
++        const char * w_off = (const char *) w->data + (size_t) q0*w->nb[1];
++        const char * m_off = (const char *) m->data + (size_t) q0*m->nb[1];
++
++        const dim3 grid1((n_stride + QSA_IX_K - 1)/QSA_IX_K, (nb + QSA_IX_Q - 1)/QSA_IX_Q,
++                (unsigned) n_stream);
++        const ggml_cuda_kernel_launch_params launch1(grid1, dim3(QSA_IX_THREADS, 1, 1), 0, stream);
++        const size_t row  = (size_t) n_stride*sizeof(float);
++        const size_t plane = row*nb;
++        if (k->type == GGML_TYPE_F32) {
++            ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<float>, launch1,
++                    (const float *) q_off, (const float *) k->data, (const float *) w_off, (const half *) m_off,
++                    scratch_alloc.get(), nb, n_stride, nem3,
++                    q->nb[1], q->nb[2], q->nb[3],
++                    k->nb[2], k->nb[3],
++                    w->nb[1], w->nb[3],
++                    m->nb[1], m->nb[3],
++                    row, plane);
++        } else {
++            ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<half>, launch1,
++                    (const float *) q_off, (const half *) k->data, (const float *) w_off, (const half *) m_off,
++                    scratch_alloc.get(), nb, n_stride, nem3,
++                    q->nb[1], q->nb[2], q->nb[3],
++                    k->nb[2], k->nb[3],
++                    w->nb[1], w->nb[3],
++                    m->nb[1], m->nb[3],
++                    row, plane);
++        }
++
++        const dim3 grid2((unsigned) nb, 1, (unsigned) n_stream);
++        ggml_cuda_kernel_launch(qsa_topk_kernel,
++                ggml_cuda_kernel_launch_params(grid2, dim3(QSA_TOPK_THREADS, 1, 1), 0, stream),
++                scratch_alloc.get(), nb, n_stride, n_scan, n_top,
++                (int *) dst->data + (size_t) q0*n_top, n_batch);
++    }
+ }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index ae74cef..2306f8c 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5823,7 +5823,8 @@ struct ggml_tensor * ggml_flash_attn_ext_qsa_bits(
+         struct ggml_tensor  * mask,
+         struct ggml_tensor  * gate,
+         float                 scale,
+-        int32_t               start_pos) {
++        int32_t               start_pos,
++        int32_t               dense_until) {
+     GGML_ASSERT(q->type == GGML_TYPE_F32);
+     GGML_ASSERT(q->nb[0] == sizeof(float));
+     GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
+@@ -5844,6 +5845,7 @@ struct ggml_tensor * ggml_flash_attn_ext_qsa_bits(
+     ggml_set_op_params_i32(result, 1, (int32_t) k->ne[1]);    // n_kv
+     ggml_set_op_params_i32(result, 2, start_pos);
+     ggml_set_op_params_i32(result, 5, 1);                     // mode 1: WMMA bitmask path
++    ggml_set_op_params_i32(result, 6, dense_until);
+ 
+     result->op     = GGML_OP_FLASH_ATTN_EXT_QSA;
+     result->src[0] = q;
+@@ -6941,7 +6943,9 @@ struct ggml_tensor * ggml_qsa_indexer_topk(
+         struct ggml_tensor  * k,
+         struct ggml_tensor  * weights,
+         struct ggml_tensor  * mask,
+-        int64_t               n_top) {
++        int64_t               n_top,
++        int32_t               start_pos,
++        int32_t               kpool) {
+ 
+     GGML_ASSERT(       q->type == GGML_TYPE_F32);
+     GGML_ASSERT(       k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
+@@ -6969,6 +6973,12 @@ struct ggml_tensor * ggml_qsa_indexer_topk(
+     result->src[2] = weights;
+     result->src[3] = mask;
+ 
++    GGML_ASSERT(kpool > 0);
++
++    // causal bound for the chunked score scratch; start_pos < 0 disables it
++    ggml_set_op_params_i32(result, 0, start_pos);
++    ggml_set_op_params_i32(result, 1, kpool);
++
+     return result;
+ }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index c31c298..e5891c1 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3198,6 +3198,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+                             int   il,
+                     ggml_tensor * qsa_mask_bits,   // Gufo WMMA path: per-token block bitmask
+                          int32_t  qsa_start_pos,   // position of the first query == its KV cell
++                         int32_t  qsa_dense_until, // leading query rows below indexer_top_k: dense tiles
+                     ggml_tensor * qsa_gate,        // optional sigmoid output gate, fused in the kernel
+                           bool  * gate_applied);
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 9580af8..20ec57e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1029,8 +1029,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+             tile_q = 8;
+         }
+     }
++    // Gufo sparse threshold: the sparse selection starts once the context passes
++    // indexer_top_k (the top-k covers every cell below it, so the dense and sparse
++    // masks agree there). Queries below the threshold run dense tiles; the split is
++    // applied in build_attn_qsa via qsa_dense_until.
++    const int32_t qsa_start_pos = n_tokens > 0 ? (int32_t) ubatch.pos[0] : 0;
++    const int64_t qsa_context_end = (int64_t) qsa_start_pos + n_tokens;
++    // the sparse kernels address one unfragmented KV stream and assert k->ne[3] == 1, so a
++    // context with several KV streams (e.g. llama-perplexity n_seq > 1) stays on the dense mask
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+-        inp_kpool->n_kv >= 8192 && n_tokens >= tile_q && n_tokens % tile_q == 0;
++        mctx_hyb->get_n_stream() == 1 &&
++        qsa_context_end > hparams.indexer_top_k && n_tokens >= tile_q && n_tokens % tile_q == 0;
+ 
+     // Gufo WMMA path: the union is built inside the attention kernel from a per-token block
+     // bitmask, so the union/expand ops and the rows[]/keep[] indirection are gone. It needs one
+@@ -1040,11 +1049,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         const char * v = getenv("LLAMA_QWEN4_QSA_WMMA");
+         return !(v != nullptr && v[0] == '0');
+     }();
+-    const int32_t qsa_start_pos = n_tokens > 0 ? (int32_t) ubatch.pos[0] : 0;
+     const bool qsa_bits = qsa_sparse && qsa_wmma_enabled && n_tokens % 4 == 0 &&
+         mctx_hyb->kpool_ubatch_identity(ubatch) &&
+         (int64_t) qsa_start_pos + n_tokens <= inp_kpool->n_kv;
+ 
++    // queries with pos < indexer_top_k keep full causal attention; the rest use the
++    // sparse block selection. The kernel splits per 4-query tile, and this ubatch
++    // can straddle the threshold (see build_layer_attn).
+     *qsa_bits_out = nullptr;
+     *start_pos_out = qsa_start_pos;
+ 
+@@ -1060,7 +1071,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     ggml_tensor * score = nullptr;
+     ggml_tensor * top_k = nullptr;
+     if (qsa_fused_topk) {
+-        top_k = ggml_qsa_indexer_topk(ctx0, q, pooled, weights, inp_kpool->pool_mask, n_top_pool);
++        top_k = ggml_qsa_indexer_topk(ctx0, q, pooled, weights, inp_kpool->pool_mask, n_top_pool,
++                qsa_bits ? qsa_start_pos : -1, (int32_t) kpool);
+         cb(top_k, "indexer_top_k", il);
+     } else {
+         score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+@@ -1175,6 +1187,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         int                       il,
+         ggml_tensor *             qsa_mask_bits,
+         int32_t                   qsa_start_pos,
++        int32_t                   qsa_dense_until,
+         ggml_tensor *             qsa_gate,
+         bool                    * gate_applied) {
+     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+@@ -1227,7 +1240,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor * kp = ggml_permute(ctx0, to4(k), 0, 2, 1, 3);
+         ggml_tensor * vp = ggml_permute(ctx0, to4(v), 0, 2, 1, 3);
+         cur = ggml_flash_attn_ext_qsa_bits(ctx0, qp, kp, vp, qsa_mask_bits, qsa_gate,
+-                kq_scale, qsa_start_pos);
++                kq_scale, qsa_start_pos, qsa_dense_until);
+         // [D, H, T] -> [D*H, T], as build_attn_mha does
+         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+         if (gate_applied != nullptr) {
+@@ -1276,6 +1289,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     int32_t       qsa_start_pos = 0;
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il,
+             &qsa_union, &qsa_bits, &qsa_start_pos) : nullptr;
++    // Gufo sparse threshold: only rows at or past indexer_top_k use the block
++    // selection; the leading rows of an ubatch that straddles it run dense tiles.
++    const int32_t qsa_dense_until = qsa_bits == nullptr ? 0 : (int32_t) std::max<int64_t>(0,
++            std::min<int64_t>(n_tokens, (int64_t) hparams.indexer_top_k - qsa_start_pos));
+     bool gate_applied = false;
+ 
+     const llama_rope_params rope_params = model.get_rope_params(cparams, il);
+@@ -1370,7 +1387,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     if (sel || qsa_union || qsa_bits) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel,
+-                kq_scale, il, qsa_bits, qsa_start_pos, gate, &gate_applied);
++                kq_scale, il, qsa_bits, qsa_start_pos, qsa_dense_until, gate, &gate_applied);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+diff --git a/tests/test-qsa-fa.cpp b/tests/test-qsa-fa.cpp
+index 03c0dd9..3b69377 100644
+--- a/tests/test-qsa-fa.cpp
++++ b/tests/test-qsa-fa.cpp
+@@ -181,7 +181,7 @@ static selection build_selection(int64_t n_kv, int64_t n_tokens, int64_t u_max,
+ // its position; the tail of its own incomplete block is always visible. The same
+ // picks feed the legacy union path so both impls can be compared on one input.
+ static selection build_selection_causal(int64_t n_kv, int64_t n_tokens, int64_t u_max,
+-                                        uint32_t seed) {
++                                        uint32_t seed, int64_t dense_rows) {
+     const int64_t kpool = 4;
+     const int64_t n_pool = n_kv/kpool;
+     const int64_t n_top  = u_max/kpool;
+@@ -244,6 +244,17 @@ static selection build_selection_causal(int64_t n_kv, int64_t n_tokens, int64_t
+         for (int64_t c = tail_start; c <= abs && c < n_kv; ++c) {
+             row[c] = ggml_fp32_to_fp16(0.0f);
+         }
++
++        if (i < dense_rows) {
++            // dense rows: the reference is full causal attention and the bitmask marks every
++            // visible block (the kernel ignores it for these rows)
++            for (int64_t c = 0; c <= abs && c < n_kv; ++c) {
++                row[c] = ggml_fp32_to_fp16(0.0f);
++            }
++            for (int64_t b = 0; b < (abs + 1)/kpool; ++b) {
++                s.bits[i*mask_words + b/32] |= 1u << (b % 32);
++            }
++        }
+     }
+     (void) gen;
+     return s;
+@@ -257,6 +268,7 @@ int main(int argc, char ** argv) {
+     bool shuffle_ids = false;
+     bool dead_query  = false;
+     bool impl_bits   = false;
++    int64_t dense_rows = 0;
+     int  bench_iters = 0;
+     std::string backend_name = "cuda";
+ 
+@@ -274,6 +286,7 @@ int main(int argc, char ** argv) {
+             else if (v == "legacy") { impl_bits = false; }
+             else { fail("bad --impl"); }
+         }
++        else if (strcmp(argv[i], "--dense-rows") == 0 && i + 1 < argc) { dense_rows = atoll(argv[++i]); }
+         else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) { bench_iters = atoi(argv[++i]); }
+         else { fail("bad argument"); }
+     }
+@@ -291,11 +304,17 @@ int main(int argc, char ** argv) {
+         backend = ggml_backend_cpu_init();
+     }
+ 
++    if (dense_rows < 0 || dense_rows > n_tokens || dense_rows % 4 != 0) {
++        fail("--dense-rows must be a multiple of 4 in [0, n_tokens]");
++    }
++    if (dense_rows != 0 && !impl_bits) {
++        fail("--dense-rows only applies to --impl bits");
++    }
+     if (impl_bits && (shuffle_ids || dead_query)) {
+         fail("--impl bits does not support --shuffle / --dead-query");
+     }
+     const selection sel = impl_bits
+-        ? build_selection_causal(n_kv, n_tokens, u_max, seed)
++        ? build_selection_causal(n_kv, n_tokens, u_max, seed, dense_rows)
+         : build_selection(n_kv, n_tokens, u_max, seed, shuffle_ids, dead_query);
+ 
+     ggml_init_params params = { 256*1024*1024, nullptr, true };
+@@ -347,7 +366,7 @@ int main(int argc, char ** argv) {
+     ggml_tensor * dense  = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf((float) DKQ), 0.0f, 0.0f);
+     ggml_tensor * sparse = impl_bits
+         ? ggml_flash_attn_ext_qsa_bits(ctx, q, k, v, bits, nullptr, 1.0f/sqrtf((float) DKQ),
+-                                       (int32_t) (n_kv - n_tokens))
++                                       (int32_t) (n_kv - n_tokens), (int32_t) dense_rows)
+         : ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, 1.0f/sqrtf((float) DKQ));
+     ggml_set_name(dense, "dense");
+     ggml_set_name(sparse, "sparse");
+diff --git a/tests/test-qsa-indexer.cpp b/tests/test-qsa-indexer.cpp
+index b236a53..4381ca4 100644
+--- a/tests/test-qsa-indexer.cpp
++++ b/tests/test-qsa-indexer.cpp
+@@ -6,9 +6,11 @@
+ // (mask -inf) are not picks in either path.
+ //
+ // Usage: test-qsa-indexer [--n-pool N] [--n-tokens T] [--n-top K] [--seed S]
+-//                         [--backend cpu|cuda] [--ties] [--degenerate]
++//                         [--backend cpu|cuda] [--ties] [--degenerate] [--causal]
+ //
+ // --ties       quantise q/k so many scores are exactly equal (exercises the tie rule)
++// --causal     tell the fused op the query rows are the last n_tokens cells (start_pos =
++//              n_pool - n_tokens), so it only scores each chunk's causal prefix
+ // --degenerate every live score identical and n_pool > n_top (exercises the LDS overflow fallback)
+ 
+ #include "ggml.h"
+@@ -38,6 +40,7 @@ int main(int argc, char ** argv) {
+     uint32_t seed    = 1234;
+     bool ties        = false;
+     bool degenerate  = false;
++    bool causal      = false;
+     std::string backend_name = "cuda";
+ 
+     for (int i = 1; i < argc; ++i) {
+@@ -48,6 +51,7 @@ int main(int argc, char ** argv) {
+         else if (strcmp(argv[i], "--backend")  == 0 && i + 1 < argc) { backend_name = argv[++i]; }
+         else if (strcmp(argv[i], "--ties")     == 0) { ties = true; }
+         else if (strcmp(argv[i], "--degenerate") == 0) { degenerate = true; }
++        else if (strcmp(argv[i], "--causal") == 0) { causal = true; }
+         else { fail("bad argument"); }
+     }
+     if (n_tokens % 4 != 0) {
+@@ -56,6 +60,9 @@ int main(int argc, char ** argv) {
+     if (n_top > n_pool) {
+         fail("n_top must not exceed n_pool");
+     }
++    if (causal && n_pool < n_tokens) {
++        fail("--causal needs n_pool >= n_tokens");
++    }
+ 
+     ggml_backend_t backend = nullptr;
+     if (backend_name == "cuda") {
+@@ -80,7 +87,8 @@ int main(int argc, char ** argv) {
+ 
+     ggml_tensor * score  = ggml_lightning_indexer(ctx, q0, k0, w0, m0);
+     ggml_tensor * top_a  = ggml_top_k(ctx, score, n_top);
+-    ggml_tensor * top_b  = ggml_qsa_indexer_topk(ctx, q0, k0, w0, m0, n_top);
++    const int32_t start_pos = causal ? (int32_t) (4*n_pool - n_tokens) : -1;
++    ggml_tensor * top_b  = ggml_qsa_indexer_topk(ctx, q0, k0, w0, m0, n_top, start_pos, 4);
+     ggml_set_name(top_a, "top_a");
+     ggml_set_name(top_b, "top_b");
+ 
+@@ -119,7 +127,11 @@ int main(int argc, char ** argv) {
+         // n_live >> n_top rows are exercised
+         std::vector<ggml_fp16_t> md((size_t) n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+         for (int64_t t = 0; t < n_tokens; ++t) {
+-            const int64_t live = std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
++            // --causal: the live prefix matches the token's position, so the op's
++            // causal bound must cover exactly it
++            const int64_t live = causal
++                ? std::min<int64_t>(n_pool, ((int64_t) start_pos + t)/4 + 1)
++                : std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
+             for (int64_t p = 0; p < live; ++p) {
+                 md[p + t*n_pool] = ggml_fp32_to_fp16(0.0f);
+             }
+@@ -138,7 +150,9 @@ int main(int argc, char ** argv) {
+         std::vector<int32_t> sa, sb;
+         // the reference top-k fills a short selection with invisible (-inf) columns, which are
+         // never picks; keep only the live ones on both sides
+-        const int64_t live = std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
++        const int64_t live = causal
++            ? std::min<int64_t>(n_pool, ((int64_t) start_pos + t)/4 + 1)
++            : std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
+         for (int64_t j = 0; j < n_top; ++j) {
+             const int32_t pa = a[j + t*n_top];
+             const int32_t pb = b[j + t*n_top];
+@@ -175,9 +189,9 @@ int main(int argc, char ** argv) {
+         }
+     }
+ 
+-    printf("test-qsa-indexer: backend=%s n_pool=%lld n_tokens=%lld n_top=%lld ties=%d degenerate=%d\n",
++    printf("test-qsa-indexer: backend=%s n_pool=%lld n_tokens=%lld n_top=%lld ties=%d degenerate=%d causal=%d\n",
+            backend_name.c_str(), (long long) n_pool, (long long) n_tokens, (long long) n_top,
+-           (int) ties, (int) degenerate);
++           (int) ties, (int) degenerate, (int) causal);
+     printf("  rows with a different selected set: %lld / %lld   symmetric diff %lld   dup-rows %lld   bad-pad %lld   out-of-range %lld\n",
+            (long long) n_bad_rows, (long long) n_tokens, (long long) n_diff,
+            (long long) n_dup, (long long) n_pad_bad, (long long) n_out_of_range);
+-- 
+2.43.0
+

@@ -1,0 +1,887 @@
+From fe13852bd759cb46b2a24fe68763224b3c725962 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 20:27:34 -0800
+Subject: [PATCH 03/42] ggml: fused Qwen4 routed-MoE prompt op
+ (GGML_OP_MOE_FFN_QWEN4), +3.6% pp8192
+
+---
+ ggml/include/ggml.h                  |  19 ++++
+ ggml/src/ggml-cpu/ggml-cpu.c         | 131 +++++++++++++++++++++++++
+ ggml/src/ggml-cpu/ggml-cpu.cpp       |  12 +++
+ ggml/src/ggml-cuda/ggml-cuda.cu      |   8 ++
+ ggml/src/ggml-cuda/mmq.cu            | 141 +++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq.cuh           |   6 ++
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cu  |  93 ++++++++++++++++++
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cuh |  13 +++
+ ggml/src/ggml-cuda/quantize.cu       |  44 ++++++++-
+ ggml/src/ggml.c                      |  51 +++++++++-
+ src/models/qwen4exp.cpp              |  65 +++++++++---
+ tests/test-backend-ops.cpp           |  58 +++++++++++
+ 12 files changed, 624 insertions(+), 17 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+ create mode 100644 ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a223d69..bd436a3 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -434,6 +434,7 @@ extern "C" {
+         GGML_OP_SLEEP,
+ 
+         GGML_OP_SIGMOID_BACK,
++        GGML_OP_MOE_FFN_QWEN4,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -1358,6 +1359,24 @@ extern "C" {
+             struct ggml_tensor  * scale_as,
+             struct ggml_tensor  * scale_b);
+ 
++    // Routed Qwen4 SwiGLU experts with a softmax router.
++    // cur/result: [n_embd, n_tokens], gate_inp: [n_embd, n_expert].
++    // up/gate: [n_embd, n_ff, n_expert], down: [n_ff, n_embd, n_expert].
++    // Optional expert biases are F32 [n_out, n_expert].
++    GGML_API struct ggml_tensor * ggml_moe_ffn_qwen4(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * gate_inp,
++            struct ggml_tensor  * up,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * down,
++            struct ggml_tensor  * up_b,
++            struct ggml_tensor  * gate_b,
++            struct ggml_tensor  * down_b,
++            int32_t               top_k,
++            bool                  norm_w,
++            float                 w_scale);
++
+     // A: m columns, n rows,
+     // B: p columns, n rows,
+     // result is m columns, p rows
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..1b8697d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1890,6 +1890,128 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+ /////////////////////////////////
+ 
++static size_t ggml_moe_ffn_qwen4_work_size(const struct ggml_tensor * dst) {
++    const int64_t n_embd = dst->ne[0];
++    const int64_t n_exp = dst->src[1]->ne[1];
++    const int64_t n_ff = dst->src[2]->ne[1];
++    const int32_t top_k = ggml_get_op_params_i32(dst, 0);
++    const size_t floats = sizeof(float) * (n_exp + n_ff + top_k);
++    const size_t ids = sizeof(int32_t) * top_k;
++    const size_t quant = (n_embd / QK_K + n_ff / QK_K) * sizeof(block_q8_K);
++    return GGML_PAD(floats + ids + quant, GGML_CACHE_LINE);
++}
++
++static float ggml_moe_ffn_qwen4_dot(
++        const struct ggml_tensor * weight, int64_t row, int64_t expert,
++        const float * input, const void * input_q) {
++    const char * w = (const char *) weight->data + row * weight->nb[1] + expert * weight->nb[2];
++    float value;
++    const void * x = weight->type == GGML_TYPE_F32 ? (const void *) input : input_q;
++    type_traits_cpu[weight->type].vec_dot(weight->ne[0], &value, 0, w, 0, x, 0, 1);
++    return value;
++}
++
++static const float * ggml_moe_ffn_qwen4_bias(const struct ggml_tensor * bias, int64_t expert) {
++    return bias ? (const float *) ((const char *) bias->data + expert * bias->nb[1]) : NULL;
++}
++
++static void ggml_compute_forward_moe_ffn_qwen4(
++        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    const struct ggml_tensor * input = dst->src[0];
++    const struct ggml_tensor * router = dst->src[1];
++    const struct ggml_tensor * up = dst->src[2];
++    const struct ggml_tensor * gate = dst->src[3];
++    const struct ggml_tensor * down = dst->src[4];
++    const int64_t n_embd = dst->ne[0];
++    const int64_t n_exp = router->ne[1];
++    const int64_t n_ff = up->ne[1];
++    const int32_t top_k = ggml_get_op_params_i32(dst, 0);
++    const bool norm_w = ggml_get_op_params_i32(dst, 1);
++    const float w_scale = ggml_get_op_params_f32(dst, 2);
++    const size_t work_size = ggml_moe_ffn_qwen4_work_size(dst);
++
++    GGML_ASSERT(params->wsize >= work_size * params->nth);
++    float * probs = (float *) ((char *) params->wdata + work_size * params->ith);
++    float * hidden = probs + n_exp;
++    float * weights = hidden + n_ff;
++    int32_t * experts = (int32_t *) (weights + top_k);
++    block_q8_K * input_q = (block_q8_K *) (experts + top_k);
++    block_q8_K * hidden_q = input_q + n_embd / QK_K;
++
++    for (int64_t token = params->ith; token < dst->ne[1]; token += params->nth) {
++        const float * x = (const float *) ((const char *) input->data + token * input->nb[1]);
++        float * out = (float *) ((char *) dst->data + token * dst->nb[1]);
++        memset(out, 0, n_embd * sizeof(float));
++
++        float max_logit = -INFINITY;
++        for (int64_t e = 0; e < n_exp; ++e) {
++            probs[e] = ggml_moe_ffn_qwen4_dot(router, e, 0, x, NULL);
++            max_logit = MAX(max_logit, probs[e]);
++        }
++
++        ggml_float sum = 0;
++        for (int64_t e = 0; e < n_exp; ++e) {
++            probs[e] = expf(probs[e] - max_logit);
++            sum += (ggml_float) probs[e];
++        }
++        const float inv_sum = 1.0 / sum;
++        for (int64_t e = 0; e < n_exp; ++e) {
++            probs[e] *= inv_sum;
++        }
++
++        ggml_float selected_sum = 0;
++        for (int32_t i = 0; i < top_k; ++i) {
++            int32_t best = 0;
++            for (int32_t e = 1; e < n_exp; ++e) {
++                if (probs[e] > probs[best]) {
++                    best = e;
++                }
++            }
++            experts[i] = best;
++            weights[i] = probs[best];
++            selected_sum += (ggml_float) weights[i];
++            probs[best] = -INFINITY;
++        }
++
++        if (up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32) {
++            quantize_row_q8_K(x, input_q, n_embd);
++        }
++        const float divisor = norm_w ? MAX((float) selected_sum, 6.103515625e-5f) : 1.0f;
++        for (int32_t i = 0; i < top_k; ++i) {
++            const int32_t e = experts[i];
++            float weight = weights[i] / divisor;
++            if (w_scale != 0.0f && w_scale != 1.0f) {
++                weight *= w_scale;
++            }
++            const float * up_b = ggml_moe_ffn_qwen4_bias(dst->src[5], e);
++            const float * gate_b = ggml_moe_ffn_qwen4_bias(dst->src[6], e);
++            const float * down_b = ggml_moe_ffn_qwen4_bias(dst->src[7], e);
++
++            for (int64_t j = 0; j < n_ff; ++j) {
++                float u = ggml_moe_ffn_qwen4_dot(up, j, e, x, input_q);
++                float g = ggml_moe_ffn_qwen4_dot(gate, j, e, x, input_q);
++                if (up_b) {
++                    u += up_b[j];
++                }
++                if (gate_b) {
++                    g += gate_b[j];
++                }
++                hidden[j] = (g / (1.0f + expf(-g))) * u;
++            }
++            if (down->type != GGML_TYPE_F32) {
++                quantize_row_q8_K(hidden, hidden_q, n_ff);
++            }
++            for (int64_t j = 0; j < n_embd; ++j) {
++                float d = ggml_moe_ffn_qwen4_dot(down, j, e, hidden, hidden_q);
++                if (down_b) {
++                    d += down_b[j];
++                }
++                out[j] += weight * d;
++            }
++        }
++    }
++}
++
+ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
+     GGML_ASSERT(params);
+ 
+@@ -2028,6 +2150,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_mul_mat_id(params, tensor);
+             } break;
++        case GGML_OP_MOE_FFN_QWEN4:
++            {
++                ggml_compute_forward_moe_ffn_qwen4(params, tensor);
++            } break;
+         case GGML_OP_OUT_PROD:
+             {
+                 ggml_compute_forward_out_prod(params, tensor);
+@@ -2519,6 +2645,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_CONCAT:
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
++        case GGML_OP_MOE_FFN_QWEN4:
+         case GGML_OP_OUT_PROD:
+         case GGML_OP_SET_ROWS:
+             {
+@@ -3045,6 +3172,10 @@ struct ggml_cplan ggml_graph_plan(
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                     } break;
++                case GGML_OP_MOE_FFN_QWEN4:
++                    {
++                        cur = ggml_moe_ffn_qwen4_work_size(node) * n_tasks;
++                    } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+                         cur = 0;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index c251c6b..9982f18 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -469,6 +469,18 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
+                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
++        case GGML_OP_MOE_FFN_QWEN4:
++            for (int i = 0; i < 8; ++i) {
++                const ggml_tensor * src = op->src[i];
++                if (src && src->nb[0] != ggml_type_size(src->type)) {
++                    return false;
++                }
++                if (i >= 2 && i <= 4 && src->type != GGML_TYPE_F32 &&
++                    src->type != GGML_TYPE_Q4_K && src->type != GGML_TYPE_Q6_K) {
++                    return false;
++                }
++            }
++            return true;
+         case GGML_OP_MUL_MAT_ID:
+             // src1 is converted to vec_dot_type from F32 or BF16 only
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41f..99e633b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,3 +1,4 @@
++#include "moe-ffn-qwen4.cuh"
+ #include "ggml-cuda.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+@@ -2778,6 +2779,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                     ggml_cuda_op_mul_mat_scale(ctx, dst);
+                 }
+             } break;
++#ifdef GGML_USE_HIP
++        case GGML_OP_MOE_FFN_QWEN4:
++            ggml_cuda_op_moe_ffn_qwen4(ctx, dst, ggml_cuda_mul_mat);
++            break;
++#endif
+         case GGML_OP_MUL_MAT_ID: {
+                 const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
+                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
+@@ -4221,6 +4227,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 default:
+                     return false;
+             }
++        case GGML_OP_MOE_FFN_QWEN4:
++            return ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index e58c2fc..8cbb011 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -2,6 +2,9 @@
+ #include "mmq.cuh"
+ #include "quantize.cuh"
+ #include "mmid.cuh"
++#ifdef GGML_USE_HIP
++#include "moe-ffn-qwen4.cuh"
++#endif
+ 
+ #include <cstdint>
+ 
+@@ -397,6 +400,144 @@ void ggml_cuda_mul_mat_q(
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+ }
+ 
++#ifdef GGML_USE_HIP
++// A single compact order serves all three matmuls, even when their tile widths differ.
++static __global__ void qwen4_histogram(const int32_t * ids, int * counts, int routes, int top_k, int experts) {
++    __shared__ int local[256];
++    const int e = threadIdx.x;
++    local[e] = 0;
++    __syncthreads();
++    const int i = blockIdx.x * blockDim.x + e;
++    if (i < routes) {
++        atomicAdd(local + ids[(i / top_k) * experts + i % top_k], 1);
++    }
++    __syncthreads();
++    if (local[e]) {
++        atomicAdd(counts + e, local[e]);
++    }
++}
++
++static __device__ void qwen4_write_tiles(ggml_cuda_mm_id_tile_spec * tiles, int tile_width, int routes,
++                                       int expert, int begin, int end) {
++    int pos = begin;
++    while (pos < end) {
++        const int next = min(pos + tile_width, end);
++        const int seam = (pos + tile_width - 1) / tile_width;
++        if (seam * tile_width >= next) {
++            break;
++        }
++        tiles[seam] = {expert, pos, next, 0};
++        pos = next;
++    }
++    tiles[(routes + tile_width - 1) / tile_width + expert] = {expert, pos, end, 0};
++}
++
++static __global__ void qwen4_scan(const int * counts, int * cursors, int routes,
++        ggml_cuda_mm_id_tile_spec * tiles_up, int j_up, ggml_cuda_mm_id_tile_spec * tiles_down, int j_down) {
++    __shared__ int scan[256];
++    const int e = threadIdx.x;
++    const int count = counts[e];
++    scan[e] = count;
++    __syncthreads();
++    for (int gap = 1; gap < 256; gap *= 2) {
++        const int delta = e >= gap ? scan[e - gap] : 0;
++        __syncthreads();
++        scan[e] += delta;
++        __syncthreads();
++    }
++    const int end = scan[e];
++    const int begin = end - count;
++    cursors[e] = begin;
++    qwen4_write_tiles(tiles_up, j_up, routes, e, begin, end);
++    if (tiles_up != tiles_down) {
++        qwen4_write_tiles(tiles_down, j_down, routes, e, begin, end);
++    }
++}
++
++static __global__ void qwen4_scatter(const int32_t * ids, int * cursors, int32_t * inverse,
++                                    int32_t * sorted, int32_t * identity, int routes, int top_k, int experts) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < routes) {
++        const int ordered = atomicAdd(cursors + ids[(i / top_k) * experts + i % top_k], 1);
++        inverse[i] = ordered;
++        sorted[ordered] = i;
++        identity[i] = i;
++    }
++}
++
++void ggml_cuda_mmq_qwen4_experts(ggml_backend_cuda_context & ctx, const ggml_tensor * input,
++        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
++        const int32_t * ids, float * output, int top_k) {
++    const auto & device = ggml_cuda_info().devices[ctx.device];
++    auto & pool = ctx.pool();
++    const auto stream = ctx.stream();
++    const int experts = up->ne[2];
++    GGML_ASSERT(experts == 256);
++    const int tokens = input->ne[1];
++    const int routes = tokens * top_k;
++    const int width = up->ne[1];
++    const int input_padded = GGML_PAD(input->ne[0], MATRIX_ROW_PADDING);
++    const int width_padded = GGML_PAD(width, MATRIX_ROW_PADDING);
++    const int per_expert = (routes + experts - 1) / experts;
++    constexpr ggml_prec prec = GGML_PREC_Q8;
++
++    int threads_up, threads_down;
++    const int j_up = ggml_cuda_mmq_get_J_best(up->type, per_expert, false, device.cc, device.smpbo, prec, &threads_up);
++    const int j_down = ggml_cuda_mmq_get_J_best(down->type, per_expert, false, device.cc, device.smpbo, prec, &threads_down);
++    GGML_ASSERT(j_up > 0 && j_down > 0);
++    const int ntiles_up = (routes + j_up - 1) / j_up + experts;
++    const int ntiles_down = (routes + j_down - 1) / j_down + experts;
++    const int padding = std::max(j_up, j_down);
++
++    ggml_cuda_pool_alloc<int32_t> inverse(pool, routes);
++    ggml_cuda_pool_alloc<int32_t> sorted(pool, routes + padding);
++    ggml_cuda_pool_alloc<int32_t> identity(pool, routes + padding);
++    ggml_cuda_pool_alloc<int> counts(pool, experts);
++    ggml_cuda_pool_alloc<int> cursors(pool, experts);
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles_up(pool, ntiles_up);
++    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles_down(pool);
++    auto * down_tiles = j_up == j_down ? tiles_up.get() : tiles_down.alloc(ntiles_down);
++    ggml_cuda_pool_alloc<float> gate_data(pool, size_t(routes) * width);
++    ggml_cuda_pool_alloc<float> up_data(pool, size_t(routes) * width);
++
++    const size_t q8_padding_up = GGML_PAD(j_up * sizeof(block_q8_1_mmq), threads_up * sizeof(int));
++    const size_t q8_padding_down = GGML_PAD(j_down * sizeof(block_q8_1_mmq), threads_down * sizeof(int));
++    const auto q8_bytes = [routes](int inner) {
++        return size_t(routes) * inner * sizeof(block_q8_1_mmq) / QK8_1_MMQ;
++    };
++    ggml_cuda_pool_alloc<char> q8(pool, std::max(q8_bytes(input_padded) + q8_padding_up, q8_bytes(width_padded) + q8_padding_down));
++
++    CUDA_CHECK(cudaMemsetAsync(counts.get(), 0, experts * sizeof(int), stream));
++    constexpr int block_size = 256;
++    qwen4_histogram<<<(routes + block_size - 1) / block_size, block_size, 0, stream>>>(ids, counts.get(), routes, top_k, experts);
++    qwen4_scan<<<1, experts, 0, stream>>>(counts.get(), cursors.get(), routes, tiles_up.get(), j_up, down_tiles, j_down);
++    qwen4_scatter<<<(routes + block_size - 1) / block_size, block_size, 0, stream>>>(
++        ids, cursors.get(), inverse.get(), sorted.get(), identity.get(), routes, top_k, experts);
++
++    const auto project = [&](const ggml_tensor * weight, float * dst, const int32_t * dst_rows,
++            const ggml_cuda_mm_id_tile_spec * tiles, int ntiles, int j, int padded) {
++        const int64_t type_size = ggml_type_size(weight->type);
++        const int64_t out = weight->ne[1];
++        const int64_t q8_stride = q8_bytes(padded) / sizeof(int);
++        const mmq_args args = {
++            (const char *) weight->data, weight->type, (const int *) q8.get(), dst_rows, tiles, dst, nullptr,
++            weight->ne[0], out, routes, int64_t(weight->nb[1] / type_size), routes, out,
++            experts, 1, int64_t(weight->nb[2] / type_size), q8_stride, routes * out,
++            1, 1, int64_t(weight->nb[3] / type_size), q8_stride, routes * out, ntiles, j, {}};
++        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec);
++    };
++
++    quantize_scatter_mmq_q8_1_cuda(input->data, input->type, inverse.get(), q8.get(), up->type, input->ne[0],
++        input->nb[1] / sizeof(float), input_padded, tokens, routes, top_k, stream);
++    project(gate, gate_data.get(), identity.get(), tiles_up.get(), ntiles_up, j_up, input_padded);
++    project(up, up_data.get(), identity.get(), tiles_up.get(), ntiles_up, j_up, input_padded);
++
++    ggml_cuda_quantize_qwen4_swiglu(gate_data.get(), up_data.get(), q8.get(), down->type,
++        width, width_padded, routes, stream);
++    project(down, output, sorted.get(), down_tiles, ntiles_down, j_down, width_padded);
++}
++#endif
++
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+ #ifdef GGML_CUDA_FORCE_CUBLAS
+     return false;
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 3bf2def..486a0cb 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1736,3 +1736,9 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
+ 
+ // prec_requested: the src1 precision requested by the fused MUL_MATs.
+ bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
++
++#ifdef GGML_USE_HIP
++void ggml_cuda_mmq_qwen4_experts(ggml_backend_cuda_context & ctx, const ggml_tensor * input,
++        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down,
++        const int32_t * ids, float * output, int top_k);
++#endif
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+new file mode 100644
+index 0000000..cf81ed9
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+@@ -0,0 +1,93 @@
++#include "moe-ffn-qwen4.cuh"
++
++#ifdef GGML_USE_HIP
++#include "mmq.cuh"
++#include "moe-weighted-reduction.cuh"
++#include "topk-moe.cuh"
++#endif
++
++namespace {
++
++constexpr int hidden = 2048;
++constexpr int width = 512;
++constexpr int experts = 256;
++constexpr int top = 8;
++
++#ifdef GGML_USE_HIP
++ggml_tensor qwen4_scratch(ggml_type type, void * data, ggml_backend_buffer_t buffer, int n0, int n1, int n2 = 1) {
++    ggml_tensor t = {};
++    t.type = type;
++    t.buffer = buffer;
++    t.data = data;
++    t.ne[0] = n0;
++    t.ne[1] = n1;
++    t.ne[2] = n2;
++    t.ne[3] = 1;
++    t.nb[0] = ggml_type_size(type);
++    t.nb[1] = n0 * t.nb[0];
++    t.nb[2] = n1 * t.nb[1];
++    t.nb[3] = n2 * t.nb[2];
++    return t;
++}
++#endif
++
++} // namespace
++
++bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op) {
++#ifdef GGML_USE_HIP
++    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151 || op->type != GGML_TYPE_F32 || op->ne[1] < 128 || op->ne[1] > 8192 ||
++            !ggml_is_contiguous(op) || ggml_get_op_params_i32(op, 0) != top || op->src[5] || op->src[6] || op->src[7]) {
++        return false;
++    }
++    const auto matches = [op](int i, ggml_type type, int n0, int n1, int n2) {
++        const ggml_tensor * t = op->src[i];
++        return t && t->type == type && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == n2 && t->ne[3] == 1 &&
++            ggml_is_contiguous(t);
++    };
++    return op->ne[0] == hidden && op->ne[2] == 1 && op->ne[3] == 1 &&
++        matches(0, GGML_TYPE_F32, hidden, op->ne[1], 1) && matches(1, GGML_TYPE_F32, hidden, experts, 1) &&
++        matches(2, GGML_TYPE_Q4_K, hidden, width, experts) && matches(3, GGML_TYPE_Q4_K, hidden, width, experts) &&
++        (matches(4, GGML_TYPE_Q4_K, width, hidden, experts) || matches(4, GGML_TYPE_Q6_K, width, hidden, experts));
++#else
++    GGML_UNUSED(cc);
++    GGML_UNUSED(op);
++    return false;
++#endif
++}
++
++#ifdef GGML_USE_HIP
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router) {
++    GGML_ASSERT(ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[ctx.device].cc, dst));
++    const int tokens = dst->ne[1];
++    auto & pool = ctx.pool();
++    ggml_cuda_pool_alloc<float> logits_data(pool, size_t(tokens) * experts);
++    ggml_cuda_pool_alloc<int32_t> ids_data(pool, size_t(tokens) * experts);
++    ggml_cuda_pool_alloc<float> weights_data(pool, size_t(tokens) * top);
++    ggml_cuda_pool_alloc<float> down_data(pool, size_t(tokens) * top * hidden);
++
++    auto logits = qwen4_scratch(GGML_TYPE_F32, logits_data.get(), dst->buffer, experts, tokens);
++    logits.op = GGML_OP_MUL_MAT;
++    logits.src[0] = dst->src[1];
++    logits.src[1] = dst->src[0];
++    router(ctx, logits.src[0], logits.src[1], &logits);
++
++    auto ids = qwen4_scratch(GGML_TYPE_I32, ids_data.get(), dst->buffer, experts, tokens);
++    auto weights = qwen4_scratch(GGML_TYPE_F32, weights_data.get(), dst->buffer, 1, top, tokens);
++    float scale = ggml_get_op_params_f32(dst, 2);
++    ggml_tensor clamp_op = {};
++    clamp_op.op = GGML_OP_CLAMP;
++    ggml_set_op_params_f32(&clamp_op, 0, 6.103515625e-5f);
++    ggml_tensor scale_op = {};
++    ggml_set_op_params_f32(&scale_op, 0, scale);
++
++    ggml_cuda_topk_moe_args args = {};
++    args.softmax = true;
++    ggml_cuda_op_topk_moe(ctx, &logits, &weights, &ids, ggml_get_op_params_i32(dst, 1) ? &clamp_op : nullptr,
++        scale != 0.0f && scale != 1.0f ? &scale_op : nullptr, nullptr, args);
++
++    ggml_cuda_mmq_qwen4_experts(ctx, dst->src[0], dst->src[2], dst->src[3], dst->src[4], ids_data.get(),
++        down_data.get(), top);
++    auto projected = qwen4_scratch(GGML_TYPE_F32, down_data.get(), dst->buffer, hidden, top, tokens);
++    ggml_cuda_op_moe_weighted_reduction(ctx, &projected, nullptr, &weights, dst);
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+new file mode 100644
+index 0000000..b9cf48d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "common.cuh"
++
++bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op);
++
++#ifdef GGML_USE_HIP
++using ggml_cuda_moe_router = bool (*)(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
++
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router);
++void ggml_cuda_quantize_qwen4_swiglu(const float * gate, const float * up, void * quant, ggml_type down_type,
++        int width, int width_padded, int routes, cudaStream_t stream);
++#endif
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 875a6dd..f13791f 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -1,5 +1,9 @@
+ #include "quantize.cuh"
+ #include "convert.cuh"
++#ifdef GGML_USE_HIP
++#include "moe-ffn-qwen4.cuh"
++#include "unary.cuh"
++#endif
+ #include <cstdint>
+ 
+ // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
+@@ -535,11 +539,12 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
+ }
+ 
+ // scatter: grid over tokens, quantize once, write to all the token's compact rows
+-template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter>
++template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool scatter, bool swiglu = false>
+ static __global__ void quantize_mmq_q8_1(
+         const src_t * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
+         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
++        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used,
++        const float * __restrict__ up = nullptr) {
+ 
+     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+@@ -569,7 +574,19 @@ static __global__ void quantize_mmq_q8_1(
+     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
+ 
+     // Load 4 floats per thread and calculate max. abs. value between them:
+-    const float4 xi = i0 < ne00 ? quantize_load4(x, (base_idx + i00)/4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 xi = i0 < ne00 ? quantize_load4(x, (base_idx + i00)/4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++#ifdef GGML_USE_HIP
++    if constexpr (swiglu) {
++        static_assert(!scatter && std::is_same_v<src_t, float>);
++        if (i0 < ne00) {
++            const float4 u = quantize_load4(up, (base_idx + i00)/4);
++            xi = make_float4(ggml_cuda_op_silu_single(xi.x) * u.x, ggml_cuda_op_silu_single(xi.y) * u.y,
++                             ggml_cuda_op_silu_single(xi.z) * u.z, ggml_cuda_op_silu_single(xi.w) * u.w);
++        }
++    }
++#else
++    GGML_UNUSED(up);
++#endif
+     float amax = fabsf(xi.x);
+     amax = fmaxf(amax, fabsf(xi.y));
+     amax = fmaxf(amax, fabsf(xi.z));
+@@ -712,6 +729,27 @@ void quantize_mmq_q8_1_cuda(
+     });
+ }
+ 
++#ifdef GGML_USE_HIP
++void ggml_cuda_quantize_qwen4_swiglu(const float * gate, const float * up, void * quant, ggml_type down_type,
++        int width, int width_padded, int routes, cudaStream_t stream) {
++    GGML_ASSERT(width % 4 == 0 && width_padded % QK8_1_MMQ == 0);
++    const dim3 grid(routes, (width_padded + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ));
++    const int64_t stride = int64_t(width) * routes;
++    switch (mmq_get_q8_1_ds_layout(down_type)) {
++        case MMQ_Q8_1_DS_LAYOUT_D4:
++            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_D4, false, true><<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(
++                gate, nullptr, quant, width, width, stride, stride, width_padded, routes, 1, 0, up);
++            break;
++        case MMQ_Q8_1_DS_LAYOUT_DS4:
++            quantize_mmq_q8_1<float, MMQ_Q8_1_DS_LAYOUT_DS4, false, true><<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(
++                gate, nullptr, quant, width, width, stride, stride, width_padded, routes, 1, 0, up);
++            break;
++        default:
++            GGML_ABORT("unsupported Qwen4 down projection type");
++    }
++}
++#endif
++
+ // Stores the 4 values xi of a thread, values [iu, iu + 4) of column g in a unit of 256 values, in the column group yg of the unit, see quantize.cuh for the layouts.
+ template <mmq_q8_1_ds_layout ds_layout, bool wmma>
+ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index dff1f31..f0eebcc 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1118,9 +1118,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
++    "MOE_FFN_QWEN4",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
++    "moe_ffn_qwen4(x, router, up, gate, down, up_b, gate_b, down_b)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -3488,6 +3490,51 @@ struct ggml_tensor * ggml_mul_mat_id(
+     return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
+ }
+ 
++struct ggml_tensor * ggml_moe_ffn_qwen4(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * cur,
++        struct ggml_tensor  * gate_inp,
++        struct ggml_tensor  * up,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * down,
++        struct ggml_tensor  * up_b,
++        struct ggml_tensor  * gate_b,
++        struct ggml_tensor  * down_b,
++        int32_t               top_k,
++        bool                  norm_w,
++        float                 w_scale) {
++    const int64_t n_embd = cur->ne[0];
++    const int64_t n_exp = gate_inp->ne[1];
++    const int64_t n_ff = up->ne[1];
++    GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_is_matrix(cur));
++    GGML_ASSERT(gate_inp->type == GGML_TYPE_F32 && ggml_is_matrix(gate_inp) && gate_inp->ne[0] == n_embd);
++    GGML_ASSERT(up->ne[0] == n_embd && up->ne[2] == n_exp && up->ne[3] == 1);
++    GGML_ASSERT(ggml_are_same_shape(up, gate));
++    GGML_ASSERT(down->ne[0] == n_ff && down->ne[1] == n_embd && down->ne[2] == n_exp && down->ne[3] == 1);
++    GGML_ASSERT(top_k > 0 && top_k <= n_exp && n_exp <= INT32_MAX);
++    const struct ggml_tensor * biases[] = { up_b, gate_b, down_b };
++    for (int i = 0; i < 3; ++i) {
++        const struct ggml_tensor * b = biases[i];
++        GGML_ASSERT(!b || (b->type == GGML_TYPE_F32 && ggml_is_matrix(b) &&
++                          b->ne[0] == (i == 2 ? n_embd : n_ff) && b->ne[1] == n_exp));
++    }
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, cur->ne[1]);
++    result->op     = GGML_OP_MOE_FFN_QWEN4;
++    result->src[0] = cur;
++    result->src[1] = gate_inp;
++    result->src[2] = up;
++    result->src[3] = gate;
++    result->src[4] = down;
++    result->src[5] = up_b;
++    result->src[6] = gate_b;
++    result->src[7] = down_b;
++    ggml_set_op_params_i32(result, 0, top_k);
++    ggml_set_op_params_i32(result, 1, norm_w);
++    ggml_set_op_params_f32(result, 2, w_scale);
++    return result;
++}
++
+ struct ggml_tensor * ggml_mul_mat_id_ext(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * as,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..3e26b3c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
++#include <cstring>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -1236,18 +1238,57 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
+-    ggml_tensor * moe_out =
+-        build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
+-            model.layers[il].ffn_up_exps,
+-            model.layers[il].ffn_gate_exps,
+-            model.layers[il].ffn_down_exps,
+-            nullptr,
+-            n_expert, n_expert_used,
+-            LLM_FFN_SILU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+-            nullptr, model.layers[il].ffn_gate_up_exps);
++    const auto & layer = model.layers[il];
++    ggml_tensor * moe_out = nullptr;
++    const char * env = std::getenv("LLAMA_MOE_FFN_QWEN4");
++    if ((!env || std::strcmp(env, "0") != 0) && cur->ne[1] >= 128 &&
++        cur->type == GGML_TYPE_F32 && cur->ne[0] == 2048 && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
++        n_expert == 256 && n_expert_used == hparams.n_expert_used(il) &&
++        n_expert_used > 0 && n_expert_used <= n_expert &&
++        hparams.n_expert_groups <= 1 && hparams.expert_weights_norm_eps <= 0.0f &&
++        hparams.swiglu_clamp_exp[il] <= 1e-6f &&
++        !cparams.moe_random_routing && (!loras || loras->empty()) &&
++        !layer.ffn_gate_up_exps) {
++        ggml_backend_dev_t dev = model.dev_layer(il);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        const bool rocm = reg && std::strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
++        ggml_backend_buffer_type_t buft = rocm ? ggml_backend_dev_buffer_type(dev) : nullptr;
++        const auto has_weight = [&](const ggml_tensor * w, ggml_type type, int64_t n0, int64_t n1, int64_t n2) {
++            return buft && w && w->type == type && w->ne[0] == n0 && w->ne[1] == n1 && w->ne[2] == n2 && w->ne[3] == 1 &&
++                   ggml_is_contiguous(w) && w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
++                   ggml_backend_buffer_get_type(w->buffer) == buft &&
++                   !get_weight_scale(w) && !get_input_scale(w) &&
++                   (!hdmd || hdmd->rot.find(w) == hdmd->rot.end()) &&
++                   prec_policy.prec_acc.find(w) == prec_policy.prec_acc.end() &&
++                   prec_policy.prec_src1.find(w) == prec_policy.prec_src1.end();
++        };
++        if (has_weight(layer.ffn_gate_inp, GGML_TYPE_F32, 2048, 256, 1) &&
++            has_weight(layer.ffn_up_exps, GGML_TYPE_Q4_K, 2048, 512, 256) &&
++            has_weight(layer.ffn_gate_exps, GGML_TYPE_Q4_K, 2048, 512, 256) &&
++            (has_weight(layer.ffn_down_exps, GGML_TYPE_Q4_K, 512, 2048, 256) ||
++             has_weight(layer.ffn_down_exps, GGML_TYPE_Q6_K, 512, 2048, 256))) {
++            ggml_tensor * fused = ggml_moe_ffn_qwen4(ctx0, cur, layer.ffn_gate_inp, layer.ffn_up_exps,
++                    layer.ffn_gate_exps, layer.ffn_down_exps, nullptr, nullptr, nullptr,
++                    n_expert_used, true, hparams.expert_weights_scale);
++            if (ggml_backend_dev_supports_op(dev, fused)) {
++                moe_out = fused;
++            }
++        }
++    }
++
++    if (!moe_out) {
++        moe_out = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                layer.ffn_up_exps,
++                layer.ffn_gate_exps,
++                layer.ffn_down_exps,
++                nullptr,
++                n_expert, n_expert_used,
++                LLM_FFN_SILU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
++                nullptr, layer.ffn_gate_up_exps);
++    }
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 5abd5b5..ca24b77 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6910,6 +6910,62 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip =
+     init_mul_mat_id_ids(ctx, n_mats, skip);
+ }
+ 
++// GGML_OP_MOE_FFN_QWEN4
++struct test_moe_ffn_qwen4 : public test_case {
++    static constexpr int64_t n_embd = 2048;
++    static constexpr int64_t n_ff = 512;
++    static constexpr int64_t n_expert = 256;
++    static constexpr int32_t top_k = 8;
++
++    ggml_type down_type;
++    int64_t n_tokens;
++
++    test_moe_ffn_qwen4(ggml_type down_type, int64_t n_tokens) : down_type(down_type), n_tokens(n_tokens) {}
++
++    std::string vars() override {
++        return VARS_TO_STR2(down_type, n_tokens);
++    }
++
++    double max_nmse_err() override {
++        // HIP expert matmuls use Q8_1 activations; CPU expert matmuls use Q8_K.
++        return 2e-3;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_tensor * router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
++        ggml_tensor * up = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert);
++        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert);
++        ggml_tensor * down = ggml_new_tensor_3d(ctx, down_type, n_ff, n_embd, n_expert);
++        ggml_set_name(input, "input");
++        ggml_set_name(router, "router");
++        return ggml_moe_ffn_qwen4(ctx, input, router, up, gate, down, nullptr, nullptr, nullptr, top_k, true, 0.75f);
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        test_case::initialize_tensors(ctx);
++        ggml_tensor * input = ggml_get_tensor(ctx, "input");
++        ggml_tensor * router = ggml_get_tensor(ctx, "router");
++        std::vector<float> activations(ggml_nelements(input));
++        std::vector<float> router_weights(ggml_nelements(router), 0.0f);
++        ggml_backend_tensor_get(input, activations.data(), 0, ggml_nbytes(input));
++
++        // Reserve one input coordinate per token to set routing logits with a clear top-k margin.
++        // Expert 0 spans multiple tiles and the remaining slots spread across the other experts.
++        for (int64_t token = 0; token < n_tokens; ++token) {
++            auto row = activations.begin() + token * n_embd;
++            std::fill_n(row, n_tokens, 0.0f);
++            row[token] = 1.0f;
++            for (int32_t i = 0; i < top_k; ++i) {
++                const int64_t expert = i == 0 ? 0 : 1 + (7 * token + 13 * i) % (n_expert - 1);
++                router_weights[expert * n_embd + token] = float(top_k - i) * 0.125f;
++            }
++        }
++        ggml_backend_tensor_set(input, activations.data(), 0, ggml_nbytes(input));
++        ggml_backend_tensor_set(router, router_weights.data(), 0, ggml_nbytes(router));
++    }
++};
++
+ // GGML_OP_MUL_MAT_ID
+ struct test_mul_mat_id : public test_case {
+     const ggml_type type_a;
+@@ -14081,6 +14137,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++    test_cases.emplace_back(new test_moe_ffn_qwen4(GGML_TYPE_Q4_K, 128));
++    test_cases.emplace_back(new test_moe_ffn_qwen4(GGML_TYPE_Q6_K, 129));
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+-- 
+2.43.0
+

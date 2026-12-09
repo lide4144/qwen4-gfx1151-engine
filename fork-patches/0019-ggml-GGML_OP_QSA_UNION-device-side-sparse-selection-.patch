@@ -1,0 +1,1605 @@
+From e56f110970978c271bac5a7299b95beaf2114f09 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 13:07:05 -0800
+Subject: [PATCH 19/42] ggml: GGML_OP_QSA_UNION device-side sparse selection
+ (env-gated, parity recall 1.0 at 32K/64K)
+
+---
+ docs/qsa-phase2a-report.md       | 102 ++++++
+ docs/qsa-phase2b-design.md       | 156 +++++++++
+ ggml/include/ggml.h              |  32 ++
+ ggml/src/ggml-backend-meta.cpp   |   3 +-
+ ggml/src/ggml-cpu/ggml-cpu.c     |   5 +
+ ggml/src/ggml-cpu/ops.cpp        | 108 +++++++
+ ggml/src/ggml-cpu/ops.h          |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu  |  10 +
+ ggml/src/ggml-cuda/qsa-union.cu  | 209 ++++++++++++
+ ggml/src/ggml-cuda/qsa-union.cuh |   3 +
+ ggml/src/ggml.c                  |  58 +++-
+ src/llama-context.cpp            |  10 +
+ src/llama-cparams.h              |   1 +
+ src/models/qwen4exp.cpp          |  10 +
+ tests/CMakeLists.txt             |   1 +
+ tests/test-backend-ops.cpp       | 105 ++++++
+ tests/test-qsa-union.cpp         | 532 +++++++++++++++++++++++++++++++
+ 17 files changed, 1343 insertions(+), 3 deletions(-)
+ create mode 100644 docs/qsa-phase2a-report.md
+ create mode 100644 docs/qsa-phase2b-design.md
+ create mode 100644 ggml/src/ggml-cuda/qsa-union.cu
+ create mode 100644 ggml/src/ggml-cuda/qsa-union.cuh
+ create mode 100644 tests/test-qsa-union.cpp
+
+diff --git a/docs/qsa-phase2a-report.md b/docs/qsa-phase2a-report.md
+new file mode 100644
+index 0000000..c2fe793
+--- /dev/null
++++ b/docs/qsa-phase2a-report.md
+@@ -0,0 +1,102 @@
++# QSA Phase 2a — device-side union builder + parity harness
++
++Status: implemented, built, validated on the gfx1151 box. Changes are **uncommitted**.
++Phase 2b (sparse FA kernel) is not implemented; the interface is in `docs/qsa-phase2b-design.md`.
++
++## 1. What landed
++
++- `GGML_OP_QSA_UNION` (HIP fast path gated to gfx1151, CPU reference as the generic fallback): per 4-query tile, the union of the live pool picks, stored as
++  `[n_union, ids..., per-query bitmask, per-query tails]` in one I32 tensor.
++  Device in / device out, fixed shapes, no host sync, HIP-graph safe.
++- CPU reference implementation and CUDA/HIP kernel (bitmap + warp prefix scan + binary-search qmask).
++- `ggml_qsa_union()` constructor, op table entries, meta-backend split rule, CUDA `supports_op`/dispatch.
++- `LLAMA_QWEN4_QSA_UNION=1` (default off) builds the node as a side node from `build_qsa_sel`; it does not
++  feed the dense mask yet, so the output is unchanged.
++- `test-backend-ops` case `QSA_UNION` (CPU vs ROCm, byte-exact, 9/9 passing).
++- `tests/test-qsa-union` real-dump parity harness + synthetic `--selftest`.
++- `docs/qsa-phase2b-design.md`.
++
++## 2. Op layout
++
++```
++ggml_qsa_union(ctx, top_k, score, pools, tail, tile_q, u_max)
++  top_k  [n_top, n_tokens] I32   unordered picks, may repeat / be out of range
++  score  [n_pool, n_tokens] F32  optional; a pick is live iff score > -inf
++  pools  [kpool, n_pool] I32     member cells of each pool
++  tail   [kpool-1, n_tokens] I32 cells outside complete pools
++  u_max  0 -> min(tile_q*n_top, n_pool)
++  res    [GGML_QSA_UNION_WORDS(u_max, tile_q, kpool), ceil(n_tokens/tile_q)] I32
++
++per tile: [0]=n_union | [1..1+u_max)=ids ascending, 0-padded | qmask[tile_q][ceil(u_max/32)]
++          | tail[tile_q][kpool-1]
++```
++
++`GGML_QSA_UNION_WORDS(u_max,tile_q,kpool) = 1 + u_max + tile_q*ceil(u_max/32) + tile_q*(kpool-1)`.
++At 32K/64K (`u_max=2048`) one tile is 2317 words = 9.3 KB; the ubatch (256 tiles at `-ub 1024`) is 2.4 MB.
++The union is KV-head independent: the indexer selects per query, both KV heads share the list.
++
++## 3. Parity evidence
++
++Harness: `tests/test-qsa-union` replays the Phase-1 top-k dumps, rebuilds `top_k/pools/tail` (and optionally
++the F32 score), runs the op, and checks per query that
++
++- every live selected pool has its qmask bit set (recall == 1.0),
++- every qmask bit is a live pick of that query (no extra cells),
++- the union ids are strictly ascending and the tail rows match the input,
++- padding is zero and padded queries have no bits/tails.
++
++```
++./build-hip/bin/test-qsa-union --dump-dir /tmp/qsa-dump32 --tokens 32768 --backend cpu
++  tiles 81920  queries 327680  union mean 1073.8  p90 1416  max 1783  union/dense 26.21%
++  PARITY OK: recall = 1.000000, no extra cells, 327680 queries checked
++
++./build-hip/bin/test-qsa-union --dump-dir /tmp/qsa-dump64 --tokens 65536 --backend cpu
++  tiles 163840  queries 655360  union mean 1201.1  p90 1528  max 1877  union/dense 14.66%
++  PARITY OK: recall = 1.000000, no extra cells, 655360 queries checked
++```
++
++`--backend both` also compares CPU and HIP byte for byte on every ubatch; `--selftest` is a synthetic
++CPU/HIP check. `test-backend-ops -o QSA_UNION` passes 9/9 (CPU reference vs ROCm).
++
++## 4. Union statistics (real indexer)
++
++Per-layer average, 4-query tile, 10 QSA layers:
++
++| context | union pools, last ubatch | union/dense, last ubatch | union pools, all tiles | union/dense, all tiles |
++|---:|---:|---:|---:|---:|
++| 32K | ~1360 | **15.3 %** | 1073.8 | 26.2 % |
++| 64K | ~1330 | **8.3 %** | 1201.1 | 14.7 % |
++
++The end-of-prompt ratios match the Phase-1 design budget (15.05 % / 9.26 %). The "all tiles" ratio is larger
++because short-context tiles (`n_kv < 2048`) select essentially every visible pool; the first 2K tokens are
++100 % dense. For long-context speed modelling use the last-ubatch numbers.
++
++**Caveat / Phase-1 discrepancy:** `qsa-probe/analysis/analyze_selection.py` loads the dump with
++`reshape(n_top, n_tokens).T`, i.e. it treats the raw buffer as `[n_top][n_tokens]` row-major. The dump hook
++copies the ggml tensor buffer, which is column-major (`ne[0]=n_top`), so the correct per-token row is
++`raw[i*n_top + j]`. The two disagree: with the ggml layout every late token has exactly 512 distinct picks;
++with the analysis layout only ~367 distinct, i.e. duplicated picks. The Phase-1 union counts (616.5 at 32K,
++759 at 64K) therefore came from a transposed view and should be re-derived before they are used for the
++128K extrapolation. The op and harness use the ggml layout and prove parity against the dense mask.
++
++## 5. Validation on the box
++
++- Clean build: `test-backend-ops`, `test-qsa-union`, `llama-bench` at `bd2ede2` + Phase 2a.
++- `test-backend-ops -o QSA_UNION`: 9/9, CPU vs ROCm byte-exact.
++- Real prefill with `LLAMA_QWEN4_QSA_UNION=1` at pp8192 runs through HIP graph capture, no host sync, no error.
++  The side node costs ~7-8 % prefill (1505.7 -> 1378.2 tok/s first pair, 1426.9 -> 1320.2 second pair), so it
++  is a diagnostics switch, not a production path.
++- Short greedy generation (16 tokens, `--temp 0 --seed 1234`, `-fa on`, `-ngl 999`) is byte-identical
++  between `LLAMA_QWEN4_QSA_UNION=0`, `=1`, and the HEAD worktree (`llama-qsa-instr`) after stripping the
++  timing line.
++- GPU edge temperature stayed at 55-58 C for all runs.
++
++## 6. Remaining work
++
++- Phase 2b: `GGML_OP_FLASH_ATTN_EXT_QSA` (see design note). Highest-risk piece is the per-query masked
++  online softmax with tails; start from the gfx1151 `fattn-mma-f16` tile body.
++- Re-run the Phase-1 selection statistics with the corrected dump layout and refresh the 32K/64K/128K
++  speed model before promising the +26 %/+73 % numbers.
++- The side-node overhead could be removed by only building the union when the sparse FA path consumes it
++  (Phase 2b), instead of `LLAMA_QWEN4_QSA_UNION=1`.
++- Multi-stream prefill and decode need their own tiling; v1 gates to single-stream prefill.
+diff --git a/docs/qsa-phase2b-design.md b/docs/qsa-phase2b-design.md
+new file mode 100644
+index 0000000..b96535e
+--- /dev/null
++++ b/docs/qsa-phase2b-design.md
+@@ -0,0 +1,156 @@
++# QSA Phase 2b — sparse FlashAttention kernel design
++
++Status: design only, **not implemented**. Phase 2a landed the device-side union builder
++(`GGML_OP_QSA_UNION`) and the parity harness that proves it is exact against the current dense mask.
++
++This note maps the Phase 2a buffer layout to the planned `GGML_OP_FLASH_ATTN_EXT_QSA` kernel and lists the
++exact integration points. It assumes the Phase 2a tree (`bd2ede2` + uncommitted Phase 2a changes).
++
++## 1. What Phase 2a produces
++
++Per layer, per ubatch, `ggml_qsa_union` returns an I32 tensor
++
++```
++dst: [words, n_tile]        n_tile = ceil(n_tokens / TQ),  TQ = 4
++words = 1 + U_max + TQ*ceil(U_max/32) + TQ*(kpool-1)
++```
++
++with `U_max = min(TQ*n_top, n_pool)` (2048 for Qwen4's 512 pools/query budget). Per tile `t`:
++
++| offset (i32 words) | contents |
++|---|---|
++| `0` | `n_union` (runtime count, ascending) |
++| `1 .. 1+U_max` | union pool ids ascending; slots `>= n_union` are 0 |
++| `1+U_max ..` | `qmask[TQ][ceil(U_max/32)]`, bit `b` of word `w` = query `q` picked union slot `w*32+b` |
++| `... .. +TQ*(kpool-1)` | `tail[TQ][kpool-1]` cells per query, read from `tail_idxs`; `-1` for queries `>= n_tokens` |
++
++Inputs used to build it (all already in the graph): `top_k [n_top, n_tokens]` I32 (unordered, may
++duplicate/contain out-of-range ids), `score [n_pool, n_tokens]` F32 (a pick is live iff `score > -inf`),
++`pool_idxs [kpool, n_pool]` I32 (member cells of each pool), `tail_idxs [kpool-1, n_tokens]` I32.
++The union is shared by both KV heads: the indexer selects one set per query, independent of the KV head, so
++the kernel block is `(tile, KV head)` and both heads read the same list. Do not duplicate the list per head.
++
++Exactness is per query: union = superset, qmask = the query's own picks. Tails are disjoint from complete
++pools by construction (`n_tail = (rank+1) % kpool`), so no cell is counted twice.
++
++## 2. Kernel interface
++
++```c
++GGML_API struct ggml_tensor * ggml_flash_attn_ext_qsa(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,        // [n_embd_head, n_head, n_tokens]
++        struct ggml_tensor  * k,        // [n_embd_head, n_head_kv, n_kv, n_stream]
++        struct ggml_tensor  * v,        // same shape as k (quantized cache allowed)
++        struct ggml_tensor  * qsa,      // [words, n_tile, 1, n_stream] I32, QSA_UNION output
++        struct ggml_tensor  * pool_idxs,// [kpool, n_pool] I32, member cells
++        float                 scale,
++        int                   il);      // for the gfx1151 gate / debug only
++```
++
++Result `[n_embd_head, n_head, n_tokens]` F32, same as `ggml_flash_attn_ext` with a mask. The op is
++single-stream in v1 (`n_stream == 1`); multi-stream needs the per-stream tile offset
++(`n_tokens/n_stream`) and is a follow-up.
++
++A block is one `(tile, KV head)`: 4 queries x `n_head/n_head_kv` query heads (8 for Qwen4: 16/2).
++Suggested shape: `blockDim = 128` or `256`, one warp per 2 query heads, `TQ=4` queries in registers,
++online softmax in F32, `kq_scale` on QK only. The existing `fattn-mma-f16.cuh` gfx11 path can be used as the
++tile body (per-pool loop instead of the dense K loop); the MMA fragment layout does not change.
++
++## 3. Inner loop
++
++For tile `t`, KV head `h`, query head set `H(h)`:
++
++```
++nu   = qsa[t][0]
++ids  = qsa[t] + 1
++qm   = qsa[t] + 1 + U_max
++tail = qsa[t] + 1 + U_max + TQ*W
++
++for u in 0..nu:                      // ascending, so K/V reads are monotonic
++    p = ids[u]
++    for j in 0..kpool:               // 4 cells of the pool
++        c = pool_idxs[j][p]          // may be n_kv sentinel: skip
++        if c >= n_kv: continue
++        load K[c]                        // f16 vec, 128 dims
++        for q in 0..TQ:                  // qmask membership
++            if !(qm[q][u/32] >> (u%32) & 1): continue
++            qk[q] = dot(q[q], K[c]) * scale
++    for q in 0..TQ:
++        if no cell of p was live for q: continue
++        online_update(q, qk[q], c)       // m, l, acc
++    load V[c] and accumulate for the same q's (after the QK pass)
++for q in 0..TQ:
++    for k in 0..kpool-1:
++        c = tail[q][k]; if c < 0 || c >= n_kv: continue
++        online_update(q, dot(q[q], K[c]) * scale, c)   // only query q
++```
++
++Notes:
++
++- No causal mask is needed: the indexer only scores visible pools, the tail is built from cells at or
++  before the query, and `qmask`/`tail` are per query. A debug `kq_mask` can be OR-ed in for validation.
++- Union pool ids are ascending (Phase 2a guarantees it), so a block can prefetch the next pool while the
++  current one is in flight; do not rely on ordering for correctness.
++- Per-pool membership costs one bit test. Do not build a dense mask inside the kernel.
++- The tail cells are at most 3 per query; handling them as `TQ*(kpool-1)` scalar iterations is negligible.
++- K/V cache types: start with F16/BF16; quantized K/V can reuse the existing dequantize helpers but adds a
++  template parameter. Phase 2b v1 gates to F16/BF16 (`cparams.kv_quantized == false`).
++- `n_kv` can exceed the fast-path tile; only the requested cells are read, so no full-cache scan.
++
++## 4. Files / functions to touch
++
++| file | change |
++|---|---|
++| `ggml/include/ggml.h` | `GGML_OP_FLASH_ATTN_EXT_QSA` enum + constructor declaration |
++| `ggml/src/ggml.c` | op name/symbol/count + constructor, result shape, op params (`scale`, `kpool`) |
++| `ggml/src/ggml-cpu/ops.cpp` | reference implementation: rebuild the selected cells and run the same attention math (used by `test-backend-ops`) |
++| `ggml/src/ggml-cpu/ggml-cpu.c` | dispatch + `n_tasks` |
++| **new** `ggml/src/ggml-cuda/fattn-qsa.cu/.cuh` | the kernel; include the union/bitmask/tail loop |
++| `ggml/src/ggml-cuda/fattn.cu` | `ggml_cuda_flash_attn_ext_qsa` dispatch, gfx1151 gate, fallback to the dense path |
++| `ggml/src/ggml-cuda/ggml-cuda.cu` | `case GGML_OP_FLASH_ATTN_EXT_QSA` in dispatch + `supports_op` |
++| `src/models/qwen4exp.cpp` | `build_qsa_sel` returns `{sel, union}` (or stashes the union in `llm_graph_input_kpool`); `build_attn_qsa` branches to `ggml_flash_attn_ext_qsa` when the gate is on and `union != nullptr`; keep the dense mask path untouched |
++| `src/models/models.h` | `build_qsa_sel` signature / return struct |
++| `src/llama-cparams.h`, `src/llama-context.cpp` | `qsa_sparse` from `LLAMA_QWEN4_QSA_SPARSE`, default off; also gate decode/short-context |
++| `tests/test-backend-ops.cpp` | CPU vs HIP op test, exact parity against the dense-mask FA reference |
++| `tests/test-qsa-union.cpp` | already landed; extend to compare the sparse FA output against `flash_attn_ext` on the same cells |
++
++Keep `build_attn_mha` (`src/llama-graph.cpp:3197`) as the dense path. The new op replaces only the
++`sel != nullptr` branch in `build_attn_qsa` (`qwen4exp.cpp:978`).
++
++## 5. Gating and fallbacks (v1)
++
++Use sparse FA only when all of the following hold; otherwise return the existing `sel` and use
++`build_attn_mha`:
++
++- `LLAMA_QWEN4_QSA_SPARSE=1` (env, default **off**);
++- prefill (`n_tokens >= 4`) and single stream; decode stays dense (a sparse decode kernel is later);
++- `n_kv >= 8192` (union overhead and bitmask cost dominate below that);
++- F16/BF16 K/V, `flash_attn == true`, no MTP/draft graph;
++- device is gfx1151 for the tuned path; other CUDA devices may use the generic template or fall back.
++
++`LLAMA_QWEN4_QSA_UNION=1` remains a diagnostics switch: it builds the union node as a side node without
++changing the output (Phase 2a behaviour). It costs ~7-8% prefill at 8K because the node is a pure extra;
++leave it off outside validation.
++
++## 6. Validation plan
++
++1. `test-backend-ops -o FLASH_ATTN_EXT_QSA` CPU vs HIP: exact max-abs < 2e-3 (f16), rel-L2 < 1e-3.
++   Cases: all-masked query, single pool, tail-only, `U=1`, full union (dense-equivalent), last partial tile,
++   ids in arbitrary order (the op must not require sorted input; Phase 2a emits sorted).
++2. Reconstruct the dense mask from the union in the CPU reference and compare the sparse FA output against
++   today's `flash_attn_ext` + `sel` on the same ubatch (the Phase 2a harness already proves the mask is
++   identical, so this is a kernel-math check).
++3. 64K greedy: first 128 tokens dense vs sparse, expect identical or tie-only differences.
++4. PPL WikiText-2 en/zh, 8 x 2048, `-fa on`, |ΔPPL| < 0.1%.
++5. Needle 4-case suite up to 131072, quality gate 31/32.
++
++## 7. Risks
++
++| risk | mitigation |
++|---|---|
++| Kernel complexity (union + per-query mask + tail + streams) | reuse the Phase 2a parity proof; start with one tile/KV head per block and scalar per-pool loop, then tune |
++| Union buffer memory (2.3 MB/layer/ubatch at 128K, 24 MB for 10 layers) | the union covers the ubatch only, not the whole cache; reuse the compute buffer, or tile the ubatch inside the op |
++| Union size is larger than Phase 1 estimated | measured 4-token union at the **end** of the prompt: ~15.3% of dense work at 32K, ~8.3% at 64K (layer average). Still a win, but re-run the speed model with these numbers |
++| Online-softmax order drift | F32 accumulation, order stable (ascending ids, tails last); op parity + PPL |
++| gfx1151 LDS/occupancy | do not copy the reference engine's staging blindly (Phase 1 microbench: shared K/V was slower); profile direct reads first |
++| Decode remains dense | separate phase; sparse decode needs a different tiling (single query, union per token) |
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index bd436a3..8cbbcea 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -415,6 +415,7 @@ extern "C" {
+         GGML_OP_DSV4_HC_PRE,
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
++        GGML_OP_QSA_UNION,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2616,6 +2617,37 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
+ 
++    // number of i32 words of one QSA union tile, see ggml_qsa_union
++    #define GGML_QSA_UNION_WORDS(u_max, tile_q, kpool) \
++        (1 + (u_max) + (tile_q)*(((u_max) + 31)/32) + (tile_q)*((kpool) - 1))
++
++    // QSA union builder: per tile of tile_q consecutive queries, the union of the live pool picks
++    //
++    // top_k:  [n_top,   n_tokens] i32, picks of each token, unordered, may repeat or be out of range
++    // score:  [n_pool,  n_tokens] f32, can be NULL: a pick is live when its score is above -inf, else every pick is live
++    // pools:  [kpool,   n_pool]   i32, the member cells of each pool, the consumer maps a union id to its cells
++    // tail:   [kpool-1, n_tokens] i32, cells kept per token outside the complete pools; out of range cells are skipped
++    // tile_q: queries per union tile, 4 for Qwen4
++    // u_max:  union slots per tile, 0 selects min(tile_q*n_top, n_pool); must not be below that bound
++    //
++    // res:    [GGML_QSA_UNION_WORDS(u_max, tile_q, kpool), n_tile] i32, n_tile = ceil(n_tokens/tile_q), per tile:
++    //   [0]              n_union, the number of distinct live pools
++    //   [1, 1+u_max)     pool ids in ascending order, the slots at or above n_union are 0
++    //   [1+u_max, ...)   qmask: ceil(u_max/32) words per query, word w bit b set when query q picked slot w*32+b
++    //   [...]            tail: kpool-1 cells per query, read from the tail rows; -1 beyond n_tokens
++    //
++    // The union is a superset of every query's live picks; qmask makes it exact per query. Queries outside
++    // causal visibility are excluded by the score, and the consumer applies qmask for the rest.
++    //
++    GGML_API struct ggml_tensor * ggml_qsa_union(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * top_k,
++            struct ggml_tensor  * score,
++            struct ggml_tensor  * pools,
++            struct ggml_tensor  * tail,
++            int64_t               tile_q,
++            int64_t               u_max);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 815488f..b3c1685 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1191,7 +1191,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_COMB:
+             case GGML_OP_DSV4_HC_PRE:
+             case GGML_OP_DSV4_HC_POST:
+-            case GGML_OP_TOP_K_MASK: {
++            case GGML_OP_TOP_K_MASK:
++            case GGML_OP_QSA_UNION: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_UNARY: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 1b8697d..c6a3a74 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2389,6 +2389,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+             } break;
++        case GGML_OP_QSA_UNION:
++            {
++                ggml_compute_forward_qsa_union(params, tensor);
++            } break;
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2572,6 +2576,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+         case GGML_OP_TOP_K_MASK:
++        case GGML_OP_QSA_UNION:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..922e528 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11952,6 +11952,114 @@ void ggml_compute_forward_top_k_mask(
+     }
+ }
+ 
++// ggml_compute_forward_qsa_union
++
++void ggml_compute_forward_qsa_union(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * top_k = dst->src[0];
++    const ggml_tensor * score = dst->src[1];
++    const ggml_tensor * pools = dst->src[2];
++    const ggml_tensor * tail  = dst->src[3];
++
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++
++    const int64_t tile_q   = ggml_get_op_params_i32(dst, 0);
++    const int64_t u_max    = ggml_get_op_params_i32(dst, 1);
++    const int64_t kpool    = tail->ne[0] + 1;
++    const int64_t n_pool   = pools->ne[1];
++    const int64_t n_top    = top_k->ne[0];
++    const int64_t n_tokens = top_k->ne[1];
++    const int64_t n_words  = (u_max + 31)/32;
++    const int64_t n_tail   = kpool - 1;
++    const int64_t n_tile   = dst->ne[1];
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    std::vector<int32_t> picks;
++    picks.reserve(tile_q*n_top);
++
++    for (int64_t it = ith; it < n_tile; it += nth) {
++        int32_t * out = (int32_t *) ((char *) dst->data + it*dst->nb[1]);
++
++        picks.clear();
++        for (int64_t q = 0; q < tile_q; ++q) {
++            const int64_t i = it*tile_q + q;
++            if (i >= n_tokens) {
++                continue;
++            }
++            const char * top_row = (const char *) top_k->data + i*top_k->nb[1];
++            for (int64_t j = 0; j < n_top; ++j) {
++                const int32_t p = *(const int32_t *) (top_row + j*top_k->nb[0]);
++                if (p < 0 || p >= n_pool) {
++                    continue;
++                }
++                if (score) {
++                    const float s = *(const float *) ((const char *) score->data
++                            + p*score->nb[0] + i*score->nb[1]);
++                    if (!(s > -INFINITY)) {
++                        continue;
++                    }
++                }
++                picks.push_back(p);
++            }
++        }
++
++        std::sort(picks.begin(), picks.end());
++        picks.erase(std::unique(picks.begin(), picks.end()), picks.end());
++
++        const int64_t n_union = (int64_t) picks.size();
++        GGML_ASSERT(n_union <= u_max);
++
++        out[0] = (int32_t) n_union;
++        for (int64_t k = 0; k < u_max; ++k) {
++            out[1 + k] = k < n_union ? picks[k] : 0;
++        }
++
++        int32_t * qmask = out + 1 + u_max;
++        memset(qmask, 0, (size_t) tile_q*n_words*sizeof(int32_t));
++
++        // qmask is the per-query projection of the union: a bit for every live pick of the query
++        for (int64_t q = 0; q < tile_q; ++q) {
++            const int64_t i = it*tile_q + q;
++            if (i >= n_tokens) {
++                continue;
++            }
++            const char * top_row = (const char *) top_k->data + i*top_k->nb[1];
++            for (int64_t j = 0; j < n_top; ++j) {
++                const int32_t p = *(const int32_t *) (top_row + j*top_k->nb[0]);
++                if (p < 0 || p >= n_pool) {
++                    continue;
++                }
++                if (score) {
++                    const float s = *(const float *) ((const char *) score->data
++                            + p*score->nb[0] + i*score->nb[1]);
++                    if (!(s > -INFINITY)) {
++                        continue;
++                    }
++                }
++                const auto pos = std::lower_bound(picks.begin(), picks.end(), p);
++                if (pos == picks.end() || *pos != p) {
++                    continue;
++                }
++                const int64_t k = pos - picks.begin();
++                qmask[q*n_words + k/32] |= (int32_t) (1u << (k % 32));
++            }
++        }
++
++        int32_t * tails = qmask + tile_q*n_words;
++        for (int64_t q = 0; q < tile_q; ++q) {
++            const int64_t i = it*tile_q + q;
++            for (int64_t k = 0; k < n_tail; ++k) {
++                tails[q*n_tail + k] = i < n_tokens
++                    ? *(const int32_t *) ((const char *) tail->data + k*tail->nb[0] + i*tail->nb[1])
++                    : -1;
++            }
++        }
++    }
++}
++
+ // ggml_compute_forward_rwkv_wkv7
+ 
+ static void ggml_compute_forward_rwkv_wkv7_f32(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 22017df..996b31a 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -109,6 +109,7 @@ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params
+ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_qsa_union(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index de9f39a..5f0a62e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -78,6 +78,7 @@
+ #include "ggml-cuda/fill.cuh"
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
++#include "ggml-cuda/qsa-union.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -3429,6 +3430,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_TOP_K_MASK:
+             ggml_cuda_op_top_k_mask(ctx, dst);
+             break;
++        case GGML_OP_QSA_UNION:
++            ggml_cuda_op_qsa_union(ctx, dst);
++            break;
+         case GGML_OP_CUSTOM:
+             if (!ggml_cuda_op_internal(ctx, dst)) {
+                 return false;
+@@ -5168,6 +5172,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
++        case GGML_OP_QSA_UNION:
++            // Phase 2a keeps the fast path on the target part only; other devices use the CPU reference.
++            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
++                op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
++                op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 &&
++                (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
+         case GGML_OP_CUSTOM:
+             return ggml_cuda_internal_op_supported(op);
+         case GGML_OP_SLEEP:
+diff --git a/ggml/src/ggml-cuda/qsa-union.cu b/ggml/src/ggml-cuda/qsa-union.cu
+new file mode 100644
+index 0000000..7a96a41
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-union.cu
+@@ -0,0 +1,209 @@
++#include "qsa-union.cuh"
++
++// QSA union builder. One block per 4-query tile:
++//   - set a bit for every live pool pick of the tile's queries in a shared bitmap
++//   - scan the bitmap in word order and emit the pool ids ascending
++//   - project the picks onto the union with a binary search to build the per-query bitmask
++// The tile is exact: the union is a superset and qmask marks the subset each query picked.
++// Everything stays on the device, shapes are fixed at graph build time, no host sync.
++
++#define QSA_UNION_BLOCK_SIZE 256
++
++static __device__ __forceinline__ int qsa_union_lower_bound(const int32_t * a, int n, int v) {
++    int lo = 0;
++    int hi = n;
++    while (lo < hi) {
++        const int mid = (lo + hi) >> 1;
++        if (a[mid] < v) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    return lo;
++}
++
++static __global__ void qsa_union_kernel(
++        const int32_t * __restrict__ top_k,
++        const float   * __restrict__ score,
++        const int32_t * __restrict__ tail,
++        int32_t       * __restrict__ dst,
++        const int64_t n_top, const int64_t n_tokens, const int64_t n_pool,
++        const int64_t tile_q, const int64_t u_max, const int64_t n_words, const int64_t n_tail,
++        const int64_t n_tile,
++        const int64_t sk0, const int64_t sk1,
++        const int64_t ss0, const int64_t ss1,
++        const int64_t st0, const int64_t st1,
++        const int64_t sd0, const int64_t sd1) {
++    const int64_t tile = blockIdx.x;
++    if (tile >= n_tile) {
++        return;
++    }
++
++    const int tid      = threadIdx.x;
++    const int nthreads = blockDim.x;
++    const int warp     = ggml_cuda_get_physical_warp_size();
++    const int lane     = tid % warp;
++    const int wid      = tid / warp;
++
++    const int npb = (int) ((n_pool + 31)/32);
++
++    extern __shared__ char smem_raw[];
++    uint32_t * bits    = (uint32_t *) smem_raw;                       // npb words
++    int32_t  * ids     = (int32_t  *) (bits + npb);                   // u_max entries
++    uint32_t * qmask   = (uint32_t *) (ids + u_max);                  // tile_q*n_words
++    int      * n_union = (int      *) (qmask + tile_q*n_words);       // 1 entry
++
++    for (int i = tid; i < npb; i += nthreads) {
++        bits[i] = 0;
++    }
++    for (int64_t i = tid; i < tile_q*n_words; i += nthreads) {
++        qmask[i] = 0;
++    }
++    __syncthreads();
++
++    // mark the live picks of all queries in the tile
++    for (int64_t idx = tid; idx < tile_q*n_top; idx += nthreads) {
++        const int64_t q = idx / n_top;
++        const int64_t j = idx % n_top;
++        const int64_t i = tile*tile_q + q;
++        if (i >= n_tokens) {
++            continue;
++        }
++        const int32_t p = top_k[j*sk0 + i*sk1];
++        if (p < 0 || p >= n_pool) {
++            continue;
++        }
++        if (score) {
++            const float s = score[p*ss0 + i*ss1];
++            if (!(s > -INFINITY)) {
++                continue;
++            }
++        }
++        atomicOr(&bits[p >> 5], (uint32_t) 1u << (p & 31));
++    }
++    __syncthreads();
++
++    // ascending union ids: warp 0 scans the bitmap words in order and writes them with a warp prefix sum.
++    // One warp is enough (npb <= 1024 at 128K context) and avoids a block-wide scan entirely.
++    if (wid == 0) {
++        const int chunk = (npb + warp - 1)/warp;
++        const int w0    = lane*chunk;
++        const int w1    = min(w0 + chunk, npb);
++
++        int cnt = 0;
++        for (int w = w0; w < w1; ++w) {
++            cnt += __popc(bits[w]);
++        }
++
++        int v = cnt;
++        for (int off = 1; off < warp; off <<= 1) {
++            const int t = ggml_cuda_shfl_up(v, (unsigned) off, warp);
++            if (lane >= off) {
++                v += t;
++            }
++        }
++        if (lane == warp - 1) {
++            *n_union = v;
++        }
++
++        int pos = v - cnt;
++        for (int w = w0; w < w1; ++w) {
++            uint32_t x = bits[w];
++            while (x != 0) {
++                const int b = __ffs((int) x) - 1;
++                ids[pos++] = w*32 + b;
++                x &= x - 1;
++            }
++        }
++    }
++    __syncthreads();
++
++    const int nu = *n_union;
++    // qmask: find each live pick in the sorted union and set its bit
++    for (int64_t idx = tid; idx < tile_q*n_top; idx += nthreads) {
++        const int64_t q = idx / n_top;
++        const int64_t j = idx % n_top;
++        const int64_t i = tile*tile_q + q;
++        if (i >= n_tokens) {
++            continue;
++        }
++        const int32_t p = top_k[j*sk0 + i*sk1];
++        if (p < 0 || p >= n_pool) {
++            continue;
++        }
++        if (score) {
++            const float s = score[p*ss0 + i*ss1];
++            if (!(s > -INFINITY)) {
++                continue;
++            }
++        }
++        const int k = qsa_union_lower_bound(ids, nu, p);
++        if (k < nu && ids[k] == p) {
++            atomicOr(&qmask[q*n_words + k/32], (uint32_t) 1u << (k % 32));
++        }
++    }
++    __syncthreads();
++
++    int32_t * out = dst + tile*sd1;
++    out[0] = nu;
++    for (int64_t i = tid; i < u_max; i += nthreads) {
++        out[(1 + i)*sd0] = i < nu ? ids[i] : 0;
++    }
++    for (int64_t i = tid; i < tile_q*n_words; i += nthreads) {
++        out[(1 + u_max + i)*sd0] = (int32_t) qmask[i];
++    }
++    for (int64_t i = tid; i < tile_q*n_tail; i += nthreads) {
++        const int64_t q  = i / n_tail;
++        const int64_t k  = i % n_tail;
++        const int64_t tk = tile*tile_q + q;
++        out[(1 + u_max + tile_q*n_words + i)*sd0] = tk < n_tokens ? tail[k*st0 + tk*st1] : -1;
++    }
++}
++
++static void qsa_union_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * top_k = dst->src[0];
++    const ggml_tensor * score = dst->src[1];
++    const ggml_tensor * pools = dst->src[2];
++    const ggml_tensor * tail  = dst->src[3];
++
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++    GGML_ASSERT(score == nullptr || score->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++
++    const int64_t tile_q   = ggml_get_op_params_i32(dst, 0);
++    const int64_t u_max    = ggml_get_op_params_i32(dst, 1);
++    const int64_t kpool    = tail->ne[0] + 1;
++    const int64_t n_pool   = pools->ne[1];
++    const int64_t n_top    = top_k->ne[0];
++    const int64_t n_tokens = top_k->ne[1];
++    const int64_t n_tail   = kpool - 1;
++    const int64_t n_words  = (u_max + 31)/32;
++    const int64_t n_tile   = dst->ne[1];
++
++    const int64_t npb = (n_pool + 31)/32;
++    const size_t shmem = (size_t) (npb + u_max + tile_q*n_words + 1)*sizeof(int32_t);
++
++    if (shmem > 48*1024) {
++        CUDA_CHECK(cudaFuncSetAttribute((const void *) qsa_union_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shmem));
++    }
++
++    const dim3 block_dims(QSA_UNION_BLOCK_SIZE, 1, 1);
++    const dim3 grid_dims(n_tile, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, shmem, ctx.stream());
++
++    ggml_cuda_kernel_launch(qsa_union_kernel, launch_params,
++            (const int32_t *) top_k->data,
++            score ? (const float *) score->data : nullptr,
++            (const int32_t *) tail->data,
++            (int32_t *) dst->data,
++            n_top, n_tokens, n_pool, tile_q, u_max, n_words, n_tail, n_tile,
++            top_k->nb[0]/sizeof(int32_t), top_k->nb[1]/sizeof(int32_t),
++            score ? score->nb[0]/sizeof(float) : 0, score ? score->nb[1]/sizeof(float) : 0,
++            tail->nb[0]/sizeof(int32_t), tail->nb[1]/sizeof(int32_t),
++            dst->nb[0]/sizeof(int32_t), dst->nb[1]/sizeof(int32_t));
++}
++
++void ggml_cuda_op_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    qsa_union_cuda(ctx, dst);
++}
+diff --git a/ggml/src/ggml-cuda/qsa-union.cuh b/ggml/src/ggml-cuda/qsa-union.cuh
+new file mode 100644
+index 0000000..b4b855a
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-union.cuh
+@@ -0,0 +1,3 @@
++#include "common.cuh"
++
++void ggml_cuda_op_qsa_union(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 13e2407..e399a82 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_PRE",
+     "DSV4_HC_POST",
+     "TOP_K_MASK",
++    "QSA_UNION",
+ 
+     "UNARY",
+ 
+@@ -1121,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "MOE_FFN_QWEN4",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1218,6 +1219,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dsv4_hc_post(x, residual, post, comb)",
+     "top_k_mask(mask, top_k, score, blocks, extra)",
+ 
++    "qsa_union(top_k, score, pools, tail)",
++
+     "unary(x)",
+ 
+     "map_custom(x)",
+@@ -1239,7 +1242,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "moe_ffn_qwen4(x, router, up, gate, down, up_b, gate_b, down_b)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6924,6 +6927,57 @@ struct ggml_tensor * ggml_top_k_mask(
+     return result;
+ }
+ 
++// ggml_qsa_union
++
++struct ggml_tensor * ggml_qsa_union(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * top_k,
++        struct ggml_tensor  * score,
++        struct ggml_tensor  * pools,
++        struct ggml_tensor  * tail,
++        int64_t               tile_q,
++        int64_t               u_max) {
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(pools->type == GGML_TYPE_I32 && pools->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(tail->type  == GGML_TYPE_I32 && tail->nb[0]  == sizeof(int32_t));
++    GGML_ASSERT(tile_q > 0);
++
++    const int64_t n_top    = top_k->ne[0];
++    const int64_t n_tokens = top_k->ne[1];
++    const int64_t kpool    = tail->ne[0] + 1;
++    const int64_t n_pool   = pools->ne[1];
++
++    GGML_ASSERT(pools->ne[0] == kpool);
++    GGML_ASSERT(tail->ne[1]  == n_tokens);
++    GGML_ASSERT(tail->ne[2]  == 1 && tail->ne[3] == 1);
++
++    if (score) {
++        GGML_ASSERT(score->type == GGML_TYPE_F32 && score->nb[0] == sizeof(float));
++        GGML_ASSERT(score->ne[0] == n_pool && score->ne[1] == n_tokens);
++    }
++
++    // the widest possible union: every pick of every query in the tile, bounded by the pool count
++    const int64_t u_bound = tile_q*n_top < n_pool ? tile_q*n_top : n_pool;
++    const int64_t u       = u_max == 0 ? u_bound : u_max;
++    GGML_ASSERT(u >= u_bound);
++
++    const int64_t n_tile = (n_tokens + tile_q - 1)/tile_q;
++    const int64_t words  = GGML_QSA_UNION_WORDS(u, tile_q, kpool);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, words, n_tile);
++
++    ggml_set_op_params_i32(result, 0, (int32_t) tile_q);
++    ggml_set_op_params_i32(result, 1, (int32_t) u);
++
++    result->op     = GGML_OP_QSA_UNION;
++    result->src[0] = top_k;
++    result->src[1] = score;
++    result->src[2] = pools;
++    result->src[3] = tail;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..111d9d6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -315,6 +315,16 @@ llama_context::llama_context(
+     cparams.fused_top_k_mask = true;
+     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+ 
++    // Phase 2a: build the device-side QSA union as a side node, no effect on the output yet
++    cparams.qsa_union = false;
++    if (hparams.indexer_top_k > 0) {
++        const char * env = getenv("LLAMA_QWEN4_QSA_UNION");
++        cparams.qsa_union = env != nullptr && atoi(env) != 0;
++        if (cparams.qsa_union) {
++            LLAMA_LOG_INFO("%s: QSA union builder enabled (LLAMA_QWEN4_QSA_UNION)\n", __func__);
++        }
++    }
++
+     // with causal attention, the batch size is limited by the context size
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..9c07433 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -46,6 +46,7 @@ struct llama_cparams {
+     bool auto_fhc;
+     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+     bool auto_ftkm;
++    bool qsa_union;          // build the device-side QSA union per 4-query tile (Phase 2a, opt-in)
+     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index afff2eb..a936325 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -905,6 +905,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+     cb(top_k, "indexer_top_k", il);
+ 
++    // Phase 2a: the device-side union of the picks of each 4-query tile. This is a side node while the
++    // sparse FA kernel is missing: it runs on the device, is graph-capture safe, and does not feed the
++    // dense mask. Phase 2b branches here to ggml_flash_attn_ext_qsa instead.
++    if (cparams.qsa_union) {
++        ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
++                inp_kpool->tail_idxs, 4, 0);
++        cb(qsa_union, "qsa_union", il);
++        ggml_build_forward_expand(gf, qsa_union);
++    }
++
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d..fc1d74f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,6 +372,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+ endif()
+ 
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
++llama_build(test-qsa-union.cpp LINK ggml)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ca24b77..79e81b0 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11642,6 +11642,100 @@ struct test_top_k_mask : public test_case {
+     }
+ };
+ 
++// GGML_OP_QSA_UNION
++struct test_qsa_union : public test_case {
++    const int64_t n_pool;
++    const int64_t n_top;
++    const int64_t n_tokens;
++    const int64_t tile_q;
++    const int64_t kpool;
++    const bool    score;
++
++    std::string vars() override {
++        return VARS_TO_STR6(n_pool, n_top, n_tokens, tile_q, kpool, score);
++    }
++
++    // ids, counts and bit patterns must match across backends exactly
++    double max_err() override {
++        return 0.0;
++    }
++
++    test_qsa_union(int64_t n_pool = 512, int64_t n_top = 512, int64_t n_tokens = 64,
++            int64_t tile_q = 4, int64_t kpool = 4, bool score = true)
++        : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), tile_q(tile_q), kpool(kpool), score(score) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
++        ggml_set_name(top_k, "top_k");
++
++        ggml_tensor * s = nullptr;
++        if (score) {
++            s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tokens);
++            ggml_set_name(s, "score");
++        }
++
++        ggml_tensor * pools = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
++        ggml_set_name(pools, "pools");
++
++        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tokens);
++        ggml_set_name(tail, "tail");
++
++        ggml_tensor * out = ggml_qsa_union(ctx, top_k, s, pools, tail, tile_q, 0);
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 gen(0x5155);
++        const int32_t n_kv = (int32_t) (n_pool*kpool + 3);
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(t->name, "top_k") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                std::vector<int32_t> pick(n_pool);
++                for (int64_t i = 0; i < n_pool; ++i) {
++                    pick[i] = (int32_t) i;
++                }
++                for (int64_t r = 0; r < n_tokens; ++r) {
++                    std::shuffle(pick.begin(), pick.end(), gen);
++                    for (int64_t j = 0; j < n_top; ++j) {
++                        // duplicated, unordered picks and a few out of range ids, as a real top_k can produce
++                        const uint32_t v = gen() % 32;
++                        data[r*n_top + j] = v == 0 ? -1 : v == 1 ? (int32_t) n_pool : pick[j % n_pool];
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (strcmp(t->name, "score") == 0) {
++                std::vector<float> data(ggml_nelements(t));
++                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
++                for (auto & v : data) {
++                    // -inf marks a pick that is not visible to the row
++                    v = gen() % 5 == 0 ? -INFINITY : dis(gen);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++            } else if (strcmp(t->name, "pools") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t p = 0; p < n_pool; ++p) {
++                    for (int64_t k = 0; k < kpool; ++k) {
++                        data[p*kpool + k] = (int32_t) (p*kpool + k);
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (strcmp(t->name, "tail") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                std::uniform_int_distribution<int32_t> cell(-1, n_kv);
++                for (auto & c : data) {
++                    c = cell(gen);
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // Deserializable generic test case
+ struct input_tensor {
+     ggml_type type;
+@@ -12561,6 +12655,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+     }
+ 
++    // QSA union builder: sorted ids, per-query bitmask and tail cells must match exactly
++    test_cases.emplace_back(new test_qsa_union());
++    test_cases.emplace_back(new test_qsa_union(512, 512, 37, 4, 4, true));
++    test_cases.emplace_back(new test_qsa_union(64, 16, 13, 4, 4, true));
++    test_cases.emplace_back(new test_qsa_union(64, 16, 13, 4, 4, false));
++    test_cases.emplace_back(new test_qsa_union(97, 8, 65, 3, 2, true));
++    test_cases.emplace_back(new test_qsa_union(2048, 512, 8, 4, 4, true));
++    test_cases.emplace_back(new test_qsa_union(4096, 1024, 3, 4, 8, true));
++    test_cases.emplace_back(new test_qsa_union(1, 1, 1, 1, 2, false));
++    test_cases.emplace_back(new test_qsa_union(1001, 7, 129, 5, 3, true));
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+diff --git a/tests/test-qsa-union.cpp b/tests/test-qsa-union.cpp
+new file mode 100644
+index 0000000..b7637d9
+--- /dev/null
++++ b/tests/test-qsa-union.cpp
+@@ -0,0 +1,532 @@
++// QSA union builder parity harness.
++//
++// Replays real indexer top-k dumps (qsa-probe/instr/apply_qsa_dump.py), rebuilds the graph inputs of the
++// GGML_OP_QSA_UNION node for a single-sequence prefill, runs the op, and proves that the union + per-query
++// bitmask reconstructs exactly the dense mask that the current top_k_mask path keeps:
++//   - every live selected pool has its qmask bit set      (recall == 1.0)
++//   - every qmask bit belongs to a live pick of the query (no extra cells)
++//   - every selected cell maps through pool_idxs and every tail cell is present
++// It also reports the union size per tile and union/dense work at the context of the dump.
++//
++// Dump files are named topk_<call>_g<layer>_<n_top>x<n_tokens>.bin: int64 header {n_top, n_tokens} followed by
++// int32 [n_top, n_tokens] pool ids (see qsa-probe/instr/apply_qsa_dump.py).
++//
++// Usage:
++//   test-qsa-union --dump-dir /tmp/qsa-dump32 --tokens 32768 [--backend cpu|cuda|both]
++//                  [--with-score] [--limit-ubatches N] [--layer G]
++//
++// Default input construction treats a pick as live when its pool id is below the token's visible pool count,
++// which is exactly the -inf rule the dense top_k_mask applies (the prefill is single-sequence and by order).
++// --with-score also materialises the F32 score matrix and exercises the score path of the op.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++struct dump_file {
++    int64_t call = 0;
++    int64_t layer = 0;
++    int64_t n_top = 0;
++    int64_t n_tokens = 0;
++    std::string path;
++};
++
++struct op_case {
++    int64_t n_tokens = 0;
++    int64_t n_top    = 0;
++    int64_t n_pool   = 0;
++    int64_t kpool    = 4;
++    int64_t n_kv     = 0;
++
++    std::vector<int32_t> top_k;  // [n_top, n_tokens]
++    std::vector<int32_t> pools;  // [kpool, n_pool]
++    std::vector<int32_t> tail;   // [kpool-1, n_tokens]
++    std::vector<float>   score;  // [n_pool, n_tokens], empty unless --with-score
++};
++
++struct stats {
++    int64_t queries = 0;
++    int64_t tiles   = 0;
++    int64_t union_sum   = 0;
++    int64_t dense_sum   = 0;
++    int64_t union_max   = 0;
++    int64_t fails       = 0;
++    std::vector<int32_t> union_sizes;
++};
++
++static void fail(const char * fmt, ...) {
++    va_list ap;
++    va_start(ap, fmt);
++    fprintf(stderr, "FAIL: ");
++    vfprintf(stderr, fmt, ap);
++    fprintf(stderr, "\n");
++    va_end(ap);
++    exit(1);
++}
++
++static void read_dump(const dump_file & f, std::vector<int32_t> & top_k) {
++    std::ifstream in(f.path, std::ios::binary);
++    if (!in) {
++        fail("cannot open %s", f.path.c_str());
++    }
++    int64_t hdr[2] = {0, 0};
++    in.read((char *) hdr, sizeof(hdr));
++    if (!in || hdr[0] != f.n_top || hdr[1] != f.n_tokens) {
++        fail("bad header in %s", f.path.c_str());
++    }
++    top_k.resize((size_t) f.n_top*f.n_tokens);
++    in.read((char *) top_k.data(), (std::streamsize) top_k.size()*sizeof(int32_t));
++    if (!in) {
++        fail("short read in %s", f.path.c_str());
++    }
++}
++
++// ex = number of queries, one set of inputs for the whole prefix: positions are the running token count
++static op_case make_case(const dump_file & f, int64_t pos0, bool with_score) {
++    op_case c;
++    c.n_tokens = f.n_tokens;
++    c.n_top    = f.n_top;
++    c.n_kv     = pos0 + f.n_tokens;
++    c.n_pool   = c.n_kv / c.kpool;
++
++    read_dump(f, c.top_k);
++
++    // without the score matrix the op cannot tell a future/invisible pick from a live one, so fold the
++    // visibility rule into the picks: the dense mask drops the same ids (their score is -inf)
++    if (!with_score) {
++        for (int64_t i = 0; i < c.n_tokens; ++i) {
++            const int64_t nv = (pos0 + i + 1)/c.kpool;
++            for (int64_t j = 0; j < c.n_top; ++j) {
++                int32_t & p = c.top_k[(size_t) i*c.n_top + j];
++                if (p < 0 || p >= nv) {
++                    p = -1;
++                }
++            }
++        }
++    }
++
++    c.pools.resize((size_t) c.kpool*c.n_pool);
++    for (int64_t p = 0; p < c.n_pool; ++p) {
++        for (int64_t k = 0; k < c.kpool; ++k) {
++            c.pools[(size_t) p*c.kpool + k] = (int32_t) (p*c.kpool + k);
++        }
++    }
++
++    c.tail.assign((size_t) (c.kpool - 1)*c.n_tokens, -1);
++    const int32_t sentinel = (int32_t) c.n_kv;
++    for (int64_t i = 0; i < c.n_tokens; ++i) {
++        const int64_t pos = pos0 + i;
++        const int64_t n_tail = (pos + 1) % c.kpool;
++        for (int64_t k = 0; k < c.kpool - 1; ++k) {
++            // ggml layout: ne[0] = kpool-1 is contiguous
++            c.tail[(size_t) i*(c.kpool - 1) + k] = k < n_tail ? (int32_t) (pos - k) : sentinel;
++        }
++    }
++
++    if (with_score) {
++        c.score.assign((size_t) c.n_pool*c.n_tokens, -INFINITY);
++        for (int64_t i = 0; i < c.n_tokens; ++i) {
++            const int64_t nv = (pos0 + i + 1)/c.kpool;
++            for (int64_t p = 0; p < nv; ++p) {
++                c.score[(size_t) i*c.n_pool + p] = 0.0f;
++            }
++        }
++    }
++    return c;
++}
++
++static bool pick_live(const op_case & c, int64_t i, int32_t p) {
++    if (p < 0 || p >= c.n_pool) {
++        return false;
++    }
++    if (c.score.empty()) {
++        const int64_t nv = (c.n_kv - c.n_tokens + i + 1)/c.kpool;
++        return p < nv;
++    }
++    return c.score[(size_t) i*c.n_pool + p] > -INFINITY;
++}
++
++static ggml_backend_t backend_init(const std::string & kind) {
++    if (kind == "cpu") {
++        return ggml_backend_cpu_init();
++    }
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
++        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
++        if (type == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            continue;
++        }
++        ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
++        if (b) {
++            fprintf(stderr, "backend: %s\n", ggml_backend_dev_name(dev));
++            return b;
++        }
++    }
++    fail("no GPU backend available");
++    return nullptr;
++}
++
++static std::vector<int32_t> run_op(ggml_backend_t backend, const op_case & c) {
++    ggml_init_params params = {
++        /* .mem_size   = */ (size_t) 64*1024*1024,
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    ggml_context * ctx = ggml_init(params);
++    if (!ctx) {
++        fail("ggml_init failed");
++    }
++
++    ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.n_top, c.n_tokens);
++    ggml_set_name(top_k, "top_k");
++    ggml_tensor * score = nullptr;
++    if (!c.score.empty()) {
++        score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.n_pool, c.n_tokens);
++        ggml_set_name(score, "score");
++    }
++    ggml_tensor * pools = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.kpool, c.n_pool);
++    ggml_set_name(pools, "pools");
++    ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.kpool - 1, c.n_tokens);
++    ggml_set_name(tail, "tail");
++
++    ggml_tensor * out = ggml_qsa_union(ctx, top_k, score, pools, tail, 4, 0);
++    ggml_set_name(out, "out");
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out);
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        fail("ggml_backend_alloc_ctx_tensors failed");
++    }
++
++    ggml_backend_tensor_set(top_k, c.top_k.data(), 0, c.top_k.size()*sizeof(int32_t));
++    if (score) {
++        ggml_backend_tensor_set(score, c.score.data(), 0, c.score.size()*sizeof(float));
++    }
++    ggml_backend_tensor_set(pools, c.pools.data(), 0, c.pools.size()*sizeof(int32_t));
++    ggml_backend_tensor_set(tail,  c.tail.data(),  0, c.tail.size()*sizeof(int32_t));
++
++    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
++        fail("graph compute failed");
++    }
++    ggml_backend_synchronize(backend);
++
++    std::vector<int32_t> res((size_t) ggml_nelements(out));
++    ggml_backend_tensor_get(out, res.data(), 0, res.size()*sizeof(int32_t));
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return res;
++}
++
++// reference check of one ubatch: reconstruct the dense mask per query from the top_k and tail inputs,
++// then prove the union + qmask keeps exactly the same cells
++static void check_case(const op_case & c, const std::vector<int32_t> & out, stats & st) {
++    const int64_t kpool  = c.kpool;
++    const int64_t n_tail = kpool - 1;
++    const int64_t u_max  = std::min<int64_t>(4*c.n_top, c.n_pool);
++    const int64_t n_words = (u_max + 31)/32;
++    const int64_t words   = GGML_QSA_UNION_WORDS(u_max, 4, kpool);
++    const int64_t n_tile  = (c.n_tokens + 3)/4;
++
++    if ((int64_t) out.size() != words*n_tile) {
++        fail("output size %lld != %lld (words %lld, tiles %lld)", (long long) out.size(),
++             (long long) (words*n_tile), (long long) words, (long long) n_tile);
++    }
++
++    // pool -> union slot of the current tile
++    std::vector<int32_t> slot_of_pool(c.n_pool, -1);
++    std::vector<int32_t> stamp(c.n_pool, -1);
++    int32_t cur_stamp = 0;
++
++    for (int64_t t = 0; t < n_tile; ++t) {
++        const int32_t * tile = out.data() + t*words;
++        const int32_t n_union = tile[0];
++        const int32_t * ids   = tile + 1;
++        const uint32_t * qmask = (const uint32_t *) (tile + 1 + u_max);
++        const int32_t * tails = tile + 1 + u_max + 4*n_words;
++
++        if (n_union < 0 || n_union > u_max) {
++            fail("tile %lld: n_union %d out of [0,%lld]", (long long) t, n_union, (long long) u_max);
++        }
++        for (int32_t k = 0; k < n_union; ++k) {
++            const int32_t p = ids[k];
++            if (p < 0 || p >= c.n_pool) {
++                fail("tile %lld: union id %d out of range", (long long) t, p);
++            }
++            if (k > 0 && ids[k] <= ids[k - 1]) {
++                fail("tile %lld: union ids not strictly ascending (%d after %d)", (long long) t, ids[k], ids[k - 1]);
++            }
++            slot_of_pool[p] = k;
++        }
++        for (int32_t k = n_union; k < u_max; ++k) {
++            if (ids[k] != 0) {
++                fail("tile %lld: padding id %d at slot %d is not zero", (long long) t, ids[k], k);
++            }
++        }
++
++        for (int64_t q = 0; q < 4; ++q) {
++            const int64_t i = t*4 + q;
++            if (i >= c.n_tokens) {
++                // padded query: no bits set, tails -1
++                for (int64_t w = 0; w < n_words; ++w) {
++                    if (qmask[q*n_words + w] != 0) {
++                        fail("tile %lld q%lld: padded query has qmask bits", (long long) t, (long long) q);
++                    }
++                }
++                for (int64_t k = 0; k < n_tail; ++k) {
++                    if (tails[q*n_tail + k] != -1) {
++                        fail("tile %lld q%lld: padded query has a tail", (long long) t, (long long) q);
++                    }
++                }
++                continue;
++            }
++
++            ++cur_stamp;
++            int64_t n_live = 0;
++            for (int64_t j = 0; j < c.n_top; ++j) {
++                const int32_t p = c.top_k[(size_t) i*c.n_top + j];
++                if (!pick_live(c, i, p)) {
++                    continue;
++                }
++                if (stamp[p] != cur_stamp) {
++                    stamp[p] = cur_stamp;
++                    ++n_live;
++                }
++            }
++
++            int64_t n_bits = 0;
++            for (int32_t k = 0; k < n_union; ++k) {
++                if (qmask[q*n_words + k/32] & (1u << (k % 32))) {
++                    ++n_bits;
++                    if (stamp[ids[k]] != cur_stamp) {
++                        fail("tile %lld q%lld: qmask selects pool %d that the query did not pick",
++                             (long long) t, (long long) q, ids[k]);
++                    }
++                }
++            }
++            if (n_bits != n_live) {
++                fail("tile %lld q%lld: %lld qmask bits for %lld live picks",
++                     (long long) t, (long long) q, (long long) n_bits, (long long) n_live);
++            }
++            for (int64_t j = 0; j < c.n_top; ++j) {
++                const int32_t p = c.top_k[(size_t) i*c.n_top + j];
++                if (!pick_live(c, i, p)) {
++                    continue;
++                }
++                const int32_t k = slot_of_pool[p];
++                if (k < 0 || !(qmask[q*n_words + k/32] & (1u << (k % 32)))) {
++                    fail("tile %lld q%lld: live pick %d is missing from the union mask (recall < 1.0)",
++                         (long long) t, (long long) q, p);
++                }
++            }
++
++            // the tail is a straight copy of the input rows
++            for (int64_t k = 0; k < n_tail; ++k) {
++                const int32_t want = c.tail[(size_t) i*(c.kpool - 1) + k];
++                if (tails[q*n_tail + k] != want) {
++                    fail("tile %lld q%lld: tail %lld is %d, want %d", (long long) t, (long long) q,
++                         (long long) k, tails[q*n_tail + k], want);
++                }
++            }
++
++            ++st.queries;
++        }
++
++        // reset the slots this tile wrote
++        for (int32_t k = 0; k < n_union; ++k) {
++            slot_of_pool[ids[k]] = -1;
++        }
++
++        st.tiles++;
++        st.union_sum += n_union;
++        st.union_max = std::max<int64_t>(st.union_max, n_union);
++        st.union_sizes.push_back(n_union);
++
++        const int64_t last_i = std::min<int64_t>(t*4 + 3, c.n_tokens - 1);
++        st.dense_sum += (c.n_kv - c.n_tokens + last_i + 1)/c.kpool;
++    }
++}
++
++static void print_stats(const stats & st) {
++    if (st.tiles == 0) {
++        return;
++    }
++    std::vector<int32_t> sizes = st.union_sizes;
++    std::sort(sizes.begin(), sizes.end());
++    const double mean = (double) st.union_sum/st.tiles;
++    const double p90  = sizes[(size_t) (0.90*(sizes.size() - 1))];
++    const double ratio = 100.0*st.union_sum/std::max<int64_t>(st.dense_sum, 1);
++    printf("  tiles %lld  queries %lld  union mean %.1f  p90 %.0f  max %lld  union/dense %.2f%%\n",
++           (long long) st.tiles, (long long) st.queries, mean, p90, (long long) st.union_max, ratio);
++}
++
++int main(int argc, char ** argv) {
++    std::string dump_dir;
++    std::string backend_kind = "cpu";
++    int64_t max_tokens = -1;
++    int64_t limit_ub   = -1;
++    int64_t only_layer = -1;
++    bool with_score = false;
++    bool selftest = false;
++
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        auto next = [&]() -> std::string { if (++i >= argc) fail("missing value for %s", a.c_str()); return argv[i]; };
++        if (a == "--dump-dir") dump_dir = next();
++        else if (a == "--backend") backend_kind = next();
++        else if (a == "--tokens") max_tokens = atoll(next().c_str());
++        else if (a == "--limit-ubatches") limit_ub = atoll(next().c_str());
++        else if (a == "--layer") only_layer = atoll(next().c_str());
++        else if (a == "--with-score") with_score = true;
++        else if (a == "--selftest") selftest = true;
++        else if (a == "--help") { printf("%s\n", argv[0]); return 0; }
++        else fail("unknown argument %s", a.c_str());
++    }
++    if (dump_dir.empty() && !selftest) {
++        fail("--dump-dir is required");
++    }
++
++    ggml_backend_load_all();
++
++    if (selftest) {
++        op_case c;
++        c.n_tokens = 13;
++        c.n_top = 16;
++        c.n_pool = 64;
++        c.kpool = 4;
++        c.n_kv = 13;
++        uint32_t rng = 12345;
++        auto rnd = [&]() { rng = rng*1664525u + 1013904223u; return rng; };
++        c.top_k.resize((size_t) c.n_top*c.n_tokens);
++        for (auto & p : c.top_k) { p = (int32_t) (rnd() % (c.n_pool + 4)) - 2; }
++        c.pools.resize((size_t) c.kpool*c.n_pool);
++        for (int64_t p = 0; p < c.n_pool; ++p) for (int64_t k = 0; k < c.kpool; ++k) c.pools[p*c.kpool+k] = (int32_t)(p*c.kpool+k);
++        c.tail.assign((size_t)(c.kpool-1)*c.n_tokens, -1);
++        for (int64_t i = 0; i < c.n_tokens; ++i) for (int64_t k = 0; k < c.kpool-1; ++k) c.tail[i*(c.kpool-1)+k] = (int32_t)(i - k);
++        c.score.assign((size_t)c.n_pool*c.n_tokens, 0.0f);
++        for (int64_t i = 0; i < c.n_tokens; ++i) for (int64_t p = 0; p < c.n_pool; ++p) c.score[i*c.n_pool+p] = (rnd()%7==0) ? -INFINITY : 0.5f;
++
++        ggml_backend_t cpu = backend_init("cpu");
++        ggml_backend_t gpu = backend_init("cuda");
++        std::vector<int32_t> a = run_op(cpu, c);
++        std::vector<int32_t> b = run_op(gpu, c);
++        size_t ndiff = 0;
++        for (size_t i = 0; i < a.size(); ++i) ndiff += a[i] != b[i];
++        printf("selftest: %zu words, %zu diffs\n", a.size(), ndiff);
++        const int64_t w = GGML_QSA_UNION_WORDS(std::min<int64_t>(4*c.n_top, c.n_pool), 4, c.kpool);
++        int shown = 0;
++        for (size_t i = 0; i < a.size() && shown < 32; ++i) {
++            if (a[i] != b[i]) {
++                printf("  [%zu] cpu %d gpu %d\n", i, a[i], b[i]);
++                ++shown;
++            }
++        }
++        printf("  tiles: %lld words/tile %lld\n", (long long)(a.size()/w), (long long)w);
++        if (a != b) { printf("selftest FAIL\n"); return 1; }
++        printf("selftest OK\n");
++        return 0;
++    }
++
++    std::map<int64_t, std::vector<dump_file>> layers;
++    for (const auto & e : fs::directory_iterator(dump_dir)) {
++        if (!e.is_regular_file()) {
++            continue;
++        }
++        const std::string name = e.path().filename().string();
++        int call = 0, layer = 0, n_top = 0, n_tokens = 0;
++        if (sscanf(name.c_str(), "topk_%d_g%d_%dx%d.bin", &call, &layer, &n_top, &n_tokens) != 4) {
++            continue;
++        }
++        dump_file f;
++        f.call = call;
++        f.layer = layer;
++        f.n_top = n_top;
++        f.n_tokens = n_tokens;
++        f.path = e.path().string();
++        layers[layer].push_back(f);
++    }
++    if (layers.empty()) {
++        fail("no topk_*.bin dumps in %s", dump_dir.c_str());
++    }
++    for (auto & [l, v] : layers) {
++        std::sort(v.begin(), v.end(), [](const dump_file & a, const dump_file & b) { return a.call < b.call; });
++    }
++
++    ggml_backend_t backend = backend_init(backend_kind);
++    ggml_backend_t backend_ref = nullptr;
++    if (backend_kind == "both") {
++        backend_ref = backend_init("cpu");
++    }
++
++    stats total;
++    for (const auto & [layer, files] : layers) {
++        if (only_layer >= 0 && layer != only_layer) {
++            continue;
++        }
++        stats st;
++        int64_t pos = 0;
++        int64_t n_ub = 0;
++        for (const auto & f : files) {
++            if (max_tokens > 0 && pos >= max_tokens) {
++                break;
++            }
++            if (limit_ub > 0 && n_ub >= limit_ub) {
++                break;
++            }
++            const op_case c = make_case(f, pos, with_score);
++            const std::vector<int32_t> out = run_op(backend, c);
++
++            if (backend_ref) {
++                const std::vector<int32_t> ref = run_op(backend_ref, c);
++                if (ref != out) {
++                    fail("CPU and GPU outputs differ at layer %lld ubatch %lld", (long long) layer, (long long) n_ub);
++                }
++            }
++
++            check_case(c, out, st);
++            pos += f.n_tokens;
++            ++n_ub;
++        }
++        if (st.tiles == 0) {
++            continue;
++        }
++        printf("layer g%lld:\n", (long long) layer);
++        print_stats(st);
++        total.queries += st.queries;
++        total.tiles += st.tiles;
++        total.union_sum += st.union_sum;
++        total.dense_sum += st.dense_sum;
++        total.union_max = std::max(total.union_max, st.union_max);
++        total.union_sizes.insert(total.union_sizes.end(), st.union_sizes.begin(), st.union_sizes.end());
++    }
++
++    printf("total (%s%s):\n", backend_kind.c_str(), with_score ? ", score path" : ", visibility filter");
++    print_stats(total);
++    if (total.tiles == 0) {
++        fail("no ubatches processed");
++    }
++    printf("PARITY OK: recall = 1.000000, no extra cells, %lld queries checked\n", (long long) total.queries);
++
++    if (backend_ref) {
++        ggml_backend_free(backend_ref);
++    }
++    ggml_backend_free(backend);
++    return 0;
++}
+-- 
+2.43.0
+

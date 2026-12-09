@@ -1,0 +1,351 @@
+diff --git a/NOTICE b/NOTICE
+index 808feb0..0a9d249 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -20,7 +20,9 @@ MoeEpilogueKernel / MoeEpilogueVec4Kernel
+     launch order, specialised to the Qwen4 text attention projection)
+   - ggml/src/ggml-cuda/ggml-cuda.cu (the Q8_0/F16 attention-projection weight
+     shadow)
+-  - src/models/qwen4exp.cpp (build_layer_attn)
++  - src/models/qwen4exp.cpp (build_layer_attn, including the last-layer non-logit
++    row skip: full K/V and indexer writes, attention output/gate/attn_out and the
++    FFN/MoE only for the rows that produce logits, executor.cpp:4861-4974)
+ 
+ gufo is distributed under the MIT license, reproduced below:
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 3771d3f..c931c7f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -397,6 +397,12 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
+ 
+     res &= n_outputs == params.n_outputs;
+ 
++    // the row skip in the last layer only works when the outputs are the trailing rows, so a graph
++    // built with that assumption cannot be reused for a ubatch whose outputs are scattered
++    if (res && suffix_only && n_outputs < params.ubatch.n_tokens) {
++        res &= llama_ubatch_outputs_are_suffix(params.ubatch, n_outputs);
++    }
++
+     return res;
+ }
+ 
+@@ -3043,7 +3049,7 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
+     return cur;
+ }
+ 
+-ggml_tensor * llm_graph_context::build_inp_out_ids() const {
++ggml_tensor * llm_graph_context::build_inp_out_ids(bool suffix_only) const {
+     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
+     //       but this would make the graph topology depend on the number of output tokens, which can interfere with
+     //       features that require constant topology such as pipeline parallelism
+@@ -3052,7 +3058,7 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
+     //    return nullptr;
+     //}
+ 
+-    auto inp = std::make_unique<llm_graph_input_out_ids>(hparams, cparams, n_outputs);
++    auto inp = std::make_unique<llm_graph_input_out_ids>(hparams, cparams, n_outputs, suffix_only);
+ 
+     auto & cur = inp->out_ids;
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index f185eb7..d42a41d 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -248,12 +248,39 @@ public:
+     const llama_kv_cache_context * mctx;
+ };
+ 
++// true when every token that needs an output is one of the last n_outputs rows of the ubatch
++//   models that narrow their last layer to an output suffix (the row skip) bake that layout into
++//   the graph topology, so they must not reuse it for a ubatch with scattered output positions
++static inline bool llama_ubatch_outputs_are_suffix(const llama_ubatch & ubatch, uint32_t n_outputs) {
++    if (n_outputs > ubatch.n_tokens) {
++        return false;
++    }
++
++    // no outputs at all, or every token: any graph layout is compatible
++    if (n_outputs == 0 || n_outputs == ubatch.n_tokens) {
++        return true;
++    }
++
++    if (ubatch.output == nullptr) {
++        return false;
++    }
++
++    for (uint32_t i = 0; i < ubatch.n_tokens - n_outputs; ++i) {
++        if (ubatch.output[i] != 0) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
+ class llm_graph_input_out_ids : public llm_graph_input_i {
+ public:
+     llm_graph_input_out_ids(
+             const llama_hparams & hparams,
+             const llama_cparams & cparams,
+-            uint32_t n_outputs) : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
++            uint32_t n_outputs,
++            bool suffix_only = false) : hparams(hparams), cparams(cparams), n_outputs(n_outputs), suffix_only(suffix_only) {}
+     virtual ~llm_graph_input_out_ids() = default;
+ 
+     void set_input(const llama_ubatch * ubatch) override;
+@@ -266,6 +293,9 @@ public:
+     const llama_cparams cparams;
+ 
+     const uint32_t n_outputs;
++
++    // the graph assumes that the output rows are the trailing rows of the ubatch
++    const bool suffix_only = false;
+ };
+ 
+ // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
+@@ -1346,7 +1376,7 @@ struct llm_graph_context {
+     // same, for the lightning indexer
+     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
+     ggml_tensor * build_inp_attn_scale() const;
+-    ggml_tensor * build_inp_out_ids() const;
++    ggml_tensor * build_inp_out_ids(bool suffix_only = false) const;
+     ggml_tensor * build_inp_mean() const;
+     ggml_tensor * build_inp_cls() const;
+     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
+diff --git a/src/models/models.h b/src/models/models.h
+index e5891c1..da9ed2d 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3200,7 +3200,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                          int32_t  qsa_start_pos,   // position of the first query == its KV cell
+                          int32_t  qsa_dense_until, // leading query rows below indexer_top_k: dense tiles
+                     ggml_tensor * qsa_gate,        // optional sigmoid output gate, fused in the kernel
+-                          bool  * gate_applied);
++                          bool  * gate_applied,
++                            bool  store_only);        // last-layer row skip: cache writes only
+ 
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 20ec57e..c905e89 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -594,7 +594,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    // the last layer keeps an output suffix, see qwen4_last_rows_keep
++    ggml_tensor * inp_out_ids = build_inp_out_ids(true);
+ 
+     // the wide residual starts as hc identical copies of the embedding
+     // P5b: keep the residual streams S in bf16; cast the embedding once instead of the
+@@ -1173,6 +1174,86 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     return sel;
+ }
+ 
++
++// Gufo v0.40 (MIT) keeps the K/V and indexer writes of the last layer for every token, but only
++// computes the attention output and the FFN/MoE for the rows that produce logits
++// (executor.cpp:4861-4865 and 4893-4974, docs/gufo-longctx-analysis.md A7.3). The FFN/MoE side is
++// already cropped through inp_out_ids in graph(), so only the attention output, its gate and the
++// attn_out projection are left. Returns the number of trailing rows to compute, 0 when the skip
++// would be unsafe or is disabled (LLAMA_QWEN4_SKIP_LAST_ROWS=0).
++static int64_t qwen4_last_rows_keep(const llama_hparams & hparams, const llama_cparams & cparams,
++        const llama_ubatch & ubatch, int il, int64_t n_tokens, int64_t n_outputs) {
++    static const bool enabled = []() {
++        const char * v = std::getenv("LLAMA_QWEN4_SKIP_LAST_ROWS");
++        return !(v != nullptr && v[0] == '0');
++    }();
++
++    static const bool debug0 = std::getenv("LLAMA_QWEN4_SKIP_LAST_ROWS_DEBUG") != nullptr;
++    if (debug0 && il == (int) hparams.n_layer() - 1) {
++        int n_out_flags = 0;
++        if (ubatch.output != nullptr) {
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                n_out_flags += ubatch.output[i] != 0;
++            }
++        }
++        LLAMA_LOG_INFO("%s: il=%d nt=%lld nout=%lld flags=%d pos0=%d nseqs=%u nseqtok=%u fa=%d nextn=%d/%d suffix=%d\n",
++                __func__, il, (long long) n_tokens, (long long) n_outputs, n_out_flags,
++                (int) ubatch.pos[0], (unsigned) ubatch.n_seqs, (unsigned) ubatch.n_seq_tokens,
++                (int) cparams.flash_attn, (int) cparams.embeddings_nextn,
++                (int) cparams.embeddings_nextn_masked,
++                (int) llama_ubatch_outputs_are_suffix(ubatch, (uint32_t) n_outputs));
++    }
++    if (!enabled) {
++        return 0;
++    }
++    if (il != (int) hparams.n_layer() - 1) {
++        return 0;
++    }
++    // the rows are only dead when not all tokens need logits
++    if (n_outputs < 0 || n_outputs > n_tokens) {
++        return 0;
++    }
++    // one unfragmented sequence: the cache writes and the FA tile grid must span one stream
++    if (ubatch.n_seqs != 1 || (int64_t) ubatch.n_seq_tokens != n_tokens) {
++        return 0;
++    }
++    // an unmasked nextn head reads the full last-layer hidden state
++    if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked) {
++        return 0;
++    }
++    if (cparams.embeddings || cparams.training || !cparams.flash_attn) {
++        return 0;
++    }
++    // nothing of this chunk reaches the output: only the cache writes are needed
++    if (n_outputs == 0) {
++        static const bool debug_all = std::getenv("LLAMA_QWEN4_SKIP_LAST_ROWS_DEBUG") != nullptr;
++        if (debug_all) {
++            LLAMA_LOG_INFO("%s: last layer %d skips all %lld rows (n_outputs = 0)\n",
++                    __func__, il, (long long) n_tokens);
++        }
++        return -1;
++    }
++    // the suffix slice below assumes the output rows are the trailing rows of the ubatch
++    if (!llama_ubatch_outputs_are_suffix(ubatch, (uint32_t) n_outputs)) {
++        return 0;
++    }
++    // keep a 128-row suffix so the 4/8-query QSA tiles stay aligned with the full-batch tile grid;
++    // the extra rows are computed and then dropped
++    const int64_t n_keep = std::min<int64_t>(n_tokens, GGML_PAD(n_outputs, 128));
++    if (n_keep >= n_tokens) {
++        return 0;
++    }
++
++    static const bool debug = std::getenv("LLAMA_QWEN4_SKIP_LAST_ROWS_DEBUG") != nullptr;
++    if (debug) {
++        LLAMA_LOG_INFO("%s: last layer %d keeps rows [%lld, %lld) of %lld (n_outputs = %lld)\n",
++                __func__, il, (long long) (n_tokens - n_keep), (long long) n_tokens,
++                (long long) n_tokens, (long long) n_outputs);
++    }
++
++    return n_keep;
++}
++
+ // Dense GQA self-attention over the cells that the QSA mask keeps.
+ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         llm_graph_input_attn_kv * inp,
+@@ -1189,7 +1270,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         int32_t                   qsa_start_pos,
+         int32_t                   qsa_dense_until,
+         ggml_tensor *             qsa_gate,
+-        bool                    * gate_applied) {
++        bool                    * gate_applied,
++        bool                      store_only) {
+     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
+     if (inp->self_k_rot[il]) {
+@@ -1219,6 +1301,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+     }
+ 
++    if (store_only) {
++        // the last-layer row skip: this chunk has no output rows, so the cache writes above are
++        // the only thing layer il has to leave behind
++        return nullptr;
++    }
++
+     ggml_tensor * q = q_cur;
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+@@ -1284,6 +1372,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
++    // last-layer row skip: attention output/gate/attn_out only for the trailing rows that
++    // produce logits (the FFN/MoE rows are already cropped in graph())
++    const int64_t n_keep_rows_raw = qsa ? qwen4_last_rows_keep(hparams, cparams, ubatch, il, n_tokens, n_outputs) : 0;
++    const bool    skip_all    = n_keep_rows_raw < 0;
++    const bool    skip_last   = n_keep_rows_raw > 0;
++    const int64_t n_keep_rows = skip_last ? n_keep_rows_raw : 0;
++    const int64_t row_off     = skip_last ? n_tokens - n_keep_rows : 0;
++
+     ggml_tensor * qsa_union = nullptr;
+     ggml_tensor * qsa_bits  = nullptr;
+     int32_t       qsa_start_pos = 0;
+@@ -1383,11 +1479,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+     }
+ 
++    // the projections and the cache writes above cover every token; from here on only the
++    // trailing rows are needed
++    int32_t qsa_start_pos_q = qsa_start_pos;
++    int32_t qsa_dense_until_q = qsa_dense_until;
++
++    if (skip_last) {
++        Qcur = ggml_view_3d(ctx0, Qcur, n_embd_head, n_head, n_keep_rows,
++                Qcur->nb[1], Qcur->nb[2], row_off*Qcur->nb[2]);
++        cb(Qcur, "Qcur_last_rows", il);
++
++        gate = ggml_view_2d(ctx0, gate, gate->ne[0], n_keep_rows, gate->nb[1], row_off*gate->nb[1]);
++        cb(gate, "gate_last_rows", il);
++
++        if (qsa_bits) {
++            GGML_ASSERT((int64_t) qsa_bits->ne[1] == n_tokens);
++            qsa_bits = ggml_view_2d(ctx0, qsa_bits, qsa_bits->ne[0], n_keep_rows,
++                    qsa_bits->nb[1], row_off*qsa_bits->nb[1]);
++        }
++        if (sel) {
++            GGML_ASSERT((int64_t) sel->ne[1] == n_tokens);
++            sel = ggml_view_2d(ctx0, sel, sel->ne[0], n_keep_rows, sel->nb[1], row_off*sel->nb[1]);
++        }
++        if (qsa_union) {
++            // tile-aligned suffix, the union of each 4/8-query tile is unchanged
++            const int64_t n_tile = qsa_union->ne[1];
++            GGML_ASSERT(n_tile > 0 && n_tokens % n_tile == 0);
++            const int64_t tile_q = n_tokens / n_tile;
++            GGML_ASSERT(row_off % tile_q == 0 && n_keep_rows % tile_q == 0);
++            qsa_union = ggml_view_2d(ctx0, qsa_union, qsa_union->ne[0], n_keep_rows/tile_q,
++                    qsa_union->nb[1], (row_off/tile_q)*qsa_union->nb[1]);
++        }
++
++        // the dense/sparse split is absolute (pos < indexer_top_k), so shift it with the rows
++        qsa_start_pos_q  = qsa_start_pos + (int32_t) row_off;
++        qsa_dense_until_q = (int32_t) std::max<int64_t>(0, std::min<int64_t>(n_keep_rows,
++                (int64_t) qsa_dense_until - row_off));
++    }
++
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
++    if (skip_all) {
++        // the K/V cache and the indexer cache still cover every token, the attention output and
++        // the FFN/MoE below are pure dead work for a chunk that produces no output rows
++        build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel,
++                kq_scale, il, qsa_bits, qsa_start_pos_q, qsa_dense_until_q, gate, &gate_applied, true);
++
++        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens), 0.0f);
++        cb(cur, "attn_skip_all", il);
++
++        return cur;
++    }
++
+     if (sel || qsa_union || qsa_bits) {
+         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel,
+-                kq_scale, il, qsa_bits, qsa_start_pos, qsa_dense_until, gate, &gate_applied);
++                kq_scale, il, qsa_bits, qsa_start_pos_q, qsa_dense_until_q, gate, &gate_applied, false);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+@@ -1406,6 +1552,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     cur = build_lora_mm(model.layers[il].wo, cur);
+     cb(cur, "attn_output", il);
+ 
++    if (skip_last) {
++        // keep the rows that produce logits, pad the leading rows with zeros so the shapes match
++        // the full ubatch again: graph() crops the last layer to inp_out_ids right after this, so
++        // the padding never reaches the output
++        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, cur->ne[0], n_outputs,
++                cur->nb[1], (n_keep_rows - n_outputs)*cur->nb[1]));
++        GGML_ASSERT(cur->type == GGML_TYPE_F32);
++
++        ggml_tensor * pad = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
++                cur->ne[0], n_tokens - n_outputs), 0.0f);
++        cur = ggml_concat(ctx0, pad, cur, 1);
++        cb(cur, "attn_last_rows", il);
++    }
++
+     return cur;
+ }
+ 

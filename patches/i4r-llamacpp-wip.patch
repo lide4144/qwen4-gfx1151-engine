@@ -1,0 +1,308 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7cd1e47..da776a1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,5 @@
+ #include "moe-ffn-qwen4.cuh"
++#include "moe-i4r.cuh"
+ #include "ggml-cuda.h"
+ #include "ggml-cpp.h"
+ #include "ggml-impl.h"
+@@ -1025,7 +1026,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+ // cuda buffer
+ 
+ #ifdef GGML_USE_HIP
+-struct ggml_cuda_qwen4_w4a16 {
++struct ggml_cuda_qwen4_moe_sidecar {
+     const void * up;
+     const void * down;
+     ggml_backend_buffer_ptr packed;
+@@ -1037,7 +1038,8 @@ struct ggml_backend_cuda_buffer_context {
+     void * dev_ptr = nullptr;
+     std::string name;
+ #ifdef GGML_USE_HIP
+-    std::unordered_map<const void *, ggml_cuda_qwen4_w4a16> qwen4_w4a16;
++    std::unordered_map<const void *, ggml_cuda_qwen4_moe_sidecar> qwen4_w4a16;
++    std::unordered_map<const void *, ggml_cuda_qwen4_moe_sidecar> qwen4_i4r;
+ #endif
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+@@ -1060,8 +1062,8 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
+ }
+ 
+ #ifdef GGML_USE_HIP
+-static void * ggml_backend_cuda_qwen4_w4a16_data(const ggml_tensor * gate, const ggml_tensor * up,
+-        const ggml_tensor * down, int device) {
++static void * ggml_backend_cuda_qwen4_sidecar_data(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, int device, bool i4r) {
+     if (!gate->buffer || !ggml_backend_buffer_is_cuda(gate->buffer)) {
+         return nullptr;
+     }
+@@ -1069,15 +1071,16 @@ static void * ggml_backend_cuda_qwen4_w4a16_data(const ggml_tensor * gate, const
+     if (ctx->device != device) {
+         return nullptr;
+     }
+-    const auto it = ctx->qwen4_w4a16.find(gate->data);
+-    if (it == ctx->qwen4_w4a16.end() || it->second.up != up->data || it->second.down != down->data) {
++    const auto & sidecars = i4r ? ctx->qwen4_i4r : ctx->qwen4_w4a16;
++    const auto it = sidecars.find(gate->data);
++    if (it == sidecars.end() || it->second.up != up->data || it->second.down != down->data) {
+         return nullptr;
+     }
+     return ggml_backend_buffer_get_base(it->second.packed.get());
+ }
+ 
+-static size_t ggml_backend_cuda_qwen4_w4a16_prepare(const ggml_tensor * gate, const ggml_tensor * up,
+-        const ggml_tensor * down, bool check) {
++static size_t ggml_backend_cuda_qwen4_sidecar_prepare(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, bool check, bool i4r, uint32_t layer) {
+     if (!gate || !gate->buffer || !ggml_backend_buffer_is_cuda(gate->buffer)) {
+         return 0;
+     }
+@@ -1094,12 +1097,13 @@ static size_t ggml_backend_cuda_qwen4_w4a16_prepare(const ggml_tensor * gate, co
+             (!matches(down, GGML_TYPE_Q4_K, 512, 2048) && !matches(down, GGML_TYPE_Q6_K, 512, 2048))) {
+         return 0;
+     }
+-    if (ctx->qwen4_w4a16.count(gate->data)) {
++    auto & sidecars = i4r ? ctx->qwen4_i4r : ctx->qwen4_w4a16;
++    if (sidecars.count(gate->data)) {
+         return 0;
+     }
+ 
+     const auto start = ggml_time_us();
+-    const size_t bytes = ggml_cuda_qwen4_w4a16_bytes();
++    const size_t bytes = i4r ? ggml_cuda_qwen4_i4r_bytes() : ggml_cuda_qwen4_w4a16_bytes();
+     ggml_backend_buffer_ptr packed(ggml_backend_buft_alloc_buffer(gate->buffer->buft, bytes));
+     if (!packed) {
+         GGML_LOG_WARN("%s: %s: using the original expert projections\n", __func__, gate->name);
+@@ -1108,17 +1112,34 @@ static size_t ggml_backend_cuda_qwen4_w4a16_prepare(const ggml_tensor * gate, co
+     ggml_cuda_set_device(ctx->device);
+     const auto stream = cudaStreamPerThread;
+     void * data = ggml_backend_buffer_get_base(packed.get());
+-    ggml_cuda_qwen4_w4a16_repack(data, gate, up, down, stream);
+-    CUDA_CHECK(cudaGetLastError());
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    GGML_LOG_INFO("%s: %s: %.2f MiB, %.2f ms including allocation\n", __func__, gate->name,
++    if (i4r) {
++        if (!ggml_cuda_qwen4_i4r_repack(data, gate, up, down, layer, stream)) {
++            return 0;
++        }
++    } else {
++        ggml_cuda_qwen4_w4a16_repack(data, gate, up, down, stream);
++        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
++    GGML_LOG_INFO("%s: %s %s: %.2f MiB, %.2f ms including allocation\n", __func__,
++            i4r ? "I4R" : "W4A16", gate->name,
+             bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
+     if (check) {
+         ggml_cuda_qwen4_w4a16_check(data, gate, up, down, stream);
+     }
+-    ctx->qwen4_w4a16.emplace(gate->data, ggml_cuda_qwen4_w4a16{up->data, down->data, std::move(packed)});
++    sidecars.emplace(gate->data, ggml_cuda_qwen4_moe_sidecar{up->data, down->data, std::move(packed)});
+     return bytes;
+ }
++
++static size_t ggml_backend_cuda_qwen4_w4a16_prepare(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, bool check) {
++    return ggml_backend_cuda_qwen4_sidecar_prepare(gate, up, down, check, false, 0);
++}
++
++static size_t ggml_backend_cuda_qwen4_i4r_prepare(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, uint32_t layer) {
++    return ggml_backend_cuda_qwen4_sidecar_prepare(gate, up, down, false, true, layer);
++}
+ #endif
+ 
+ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
+@@ -2854,10 +2875,20 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                 }
+             } break;
+ #ifdef GGML_USE_HIP
+-        case GGML_OP_MOE_FFN_QWEN4:
++        case GGML_OP_MOE_FFN_QWEN4: {
++            void * i4r = nullptr;
++            if (ggml_cuda_qwen4_i4r_enabled() && dst->ne[1] >= 128 &&
++                    ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
++                i4r = ggml_backend_cuda_qwen4_sidecar_data(dst->src[3], dst->src[2], dst->src[4], ctx.device, true);
++            }
++            if (i4r) {
++                static const bool logged = (GGML_LOG_INFO("%s: Qwen4 I4R routed prefill active (%" PRId64 " tokens)\n",
++                        __func__, dst->ne[1]), true);
++                GGML_UNUSED(logged);
++            }
+             ggml_cuda_op_moe_ffn_qwen4(ctx, dst, ggml_cuda_mul_mat,
+-                ggml_backend_cuda_qwen4_w4a16_data(dst->src[3], dst->src[2], dst->src[4], ctx.device));
+-            break;
++                ggml_backend_cuda_qwen4_sidecar_data(dst->src[3], dst->src[2], dst->src[4], ctx.device, false), i4r);
++        } break;
+ #endif
+         case GGML_OP_MUL_MAT_ID: {
+                 const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
+@@ -4940,6 +4971,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
+ #ifdef GGML_USE_HIP
++    if (strcmp(name, "ggml_backend_qwen4_i4r_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_i4r_prepare;
++    }
+     if (strcmp(name, "ggml_backend_qwen4_w4a16_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_w4a16_prepare;
+     }
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+index 4326faa..0d0a5b4 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+@@ -5,6 +5,7 @@
+ 
+ #include <cmath>
+ #include "mmq.cuh"
++#include "moe-i4r.cuh"
+ #include "moe-weighted-reduction.cuh"
+ #include "topk-moe.cuh"
+ #endif
+@@ -101,11 +102,7 @@ __global__ void convert_input(const float * input, Half * output, int count) {
+     if (i < count) output[i] = Half(input[i]);
+ }
+ 
+-struct Tile {
+-    int expert;
+-    int begin;
+-    int rows;
+-};
++using Tile = ggml_cuda_qwen4_moe_tile;
+ 
+ struct Routing {
+     const int* topk_ids;
+@@ -333,6 +330,30 @@ __global__ void reduce_grouped(const int * inverse, const float * weights, const
+     out[i] = value;
+ }
+ 
++template<int BM>
++void build_routing(const Routing & routing, int routes, cudaStream_t stream) {
++    CUDA_CHECK(cudaMemsetAsync(routing.count, 0, Experts * sizeof(int), stream));
++    histogram<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
++    scan_tiles<BM><<<1, Experts, 0, stream>>>(routing);
++    scatter<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
++}
++
++void run_i4r(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * i4r, const int * ids, const float * weights) {
++    constexpr int BM = 64;
++    const int routes = dst->ne[1] * Top;
++    auto & pool = ctx.pool();
++    ggml_cuda_pool_alloc<int> route_data(pool, 2 * Experts + 2 * routes + 1);
++    ggml_cuda_pool_alloc<Tile> tiles(pool, Experts + (routes + BM - 1) / BM);
++    int * memory = route_data.get();
++    const Routing routing = {
++        ids, memory, memory + Experts, memory + 2 * Experts,
++        memory + 2 * Experts + routes, memory + 2 * Experts + 2 * routes, tiles.get(),
++    };
++    build_routing<BM>(routing, routes, ctx.stream());
++    ggml_cuda_qwen4_i4r_run(ctx, dst, i4r, routing.tiles, routing.tile_count, routing.sorted_token_ids,
++            routing.inverse, weights);
++}
++
+ void run_w4a16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * packed, const int * ids,
+         const float * weights, float * down) {
+     constexpr int BM = 32;
+@@ -350,13 +371,10 @@ void run_w4a16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * packed
+         ids, memory, memory + Experts, memory + 2 * Experts,
+         memory + 2 * Experts + routes, memory + 2 * Experts + 2 * routes, tiles.get(),
+     };
+-    CUDA_CHECK(cudaMemsetAsync(routing.count, 0, Experts * sizeof(int), stream));
+     CUDA_CHECK(cudaMemsetAsync(queues.get(), 0, 2 * sizeof(unsigned int), stream));
+     convert_input<<<(elements + Threads - 1) / Threads, Threads, 0, stream>>>(
+         static_cast<const float *>(dst->src[0]->data), input.get(), elements);
+-    histogram<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
+-    scan_tiles<BM><<<1, Experts, 0, stream>>>(routing);
+-    scatter<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
++    build_routing<BM>(routing, routes, stream);
+     project<true><<<PersistentBlocks, Threads, 0, stream>>>(
+         routing, input.get(), weight_view(packed, 0), weight_view(packed, 1), intermediate.get(), nullptr, queues.get());
+     project<false><<<PersistentBlocks, Threads, 0, stream>>>(
+@@ -544,14 +562,13 @@ void ggml_cuda_qwen4_w4a16_check(void * packed, const ggml_tensor * gate, const
+             output_error.max_abs, output_error.max_rel, output_error.nonfinite);
+ }
+ 
+-void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed) {
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed, void * i4r) {
+     GGML_ASSERT(ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[ctx.device].cc, dst));
+     const int tokens = dst->ne[1];
+     auto & pool = ctx.pool();
+     ggml_cuda_pool_alloc<float> logits_data(pool, size_t(tokens) * experts);
+     ggml_cuda_pool_alloc<int32_t> ids_data(pool, size_t(tokens) * experts);
+     ggml_cuda_pool_alloc<float> weights_data(pool, size_t(tokens) * top);
+-    ggml_cuda_pool_alloc<float> down_data(pool, size_t(tokens) * top * hidden);
+ 
+     auto logits = qwen4_scratch(GGML_TYPE_F32, logits_data.get(), dst->buffer, experts, tokens);
+     logits.op = GGML_OP_MUL_MAT;
+@@ -573,6 +590,11 @@ void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     ggml_cuda_op_topk_moe(ctx, &logits, &weights, &ids, ggml_get_op_params_i32(dst, 1) ? &clamp_op : nullptr,
+         scale != 0.0f && scale != 1.0f ? &scale_op : nullptr, nullptr, args);
+ 
++    if (i4r) {
++        run_i4r(ctx, dst, i4r, ids_data.get(), weights_data.get());
++        return;
++    }
++    ggml_cuda_pool_alloc<float> down_data(pool, size_t(tokens) * top * hidden);
+     if (packed) {
+         run_w4a16(ctx, dst, packed, ids_data.get(), weights_data.get(), down_data.get());
+         return;
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+index 6bd2149..4eeb4c1 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+@@ -7,7 +7,7 @@ bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op);
+ #ifdef GGML_USE_HIP
+ using ggml_cuda_moe_router = bool (*)(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+ 
+-void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed);
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed, void * i4r);
+ size_t ggml_cuda_qwen4_w4a16_bytes();
+ void ggml_cuda_qwen4_w4a16_repack(void * packed, const ggml_tensor * gate, const ggml_tensor * up,
+         const ggml_tensor * down, cudaStream_t stream);
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index d3bd1a5..48ebdd4 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2166,8 +2166,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
+-    const char * w4a16 = std::getenv("LLAMA_MOE_FFN_QWEN4_W4A16");
++    const char * i4r = std::getenv("LLAMA_HIP_QWEN4_I4R");
+     const char * fused = std::getenv("LLAMA_MOE_FFN_QWEN4");
++    if (arch == LLM_ARCH_QWEN4EXP && i4r && std::strcmp(i4r, "1") == 0 &&
++            (!fused || std::strcmp(fused, "0") != 0)) {
++        using prepare_fn = size_t (*)(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, uint32_t);
++        size_t bytes = 0;
++        int count = 0;
++        const int64_t start = ggml_time_us();
++        for (uint32_t i = 0; i < layers.size(); ++i) {
++            const auto & layer = layers[i];
++            const auto * gate = layer.ffn_gate_exps;
++            if (!gate || !gate->buffer || layer.ffn_gate_up_exps ||
++                    hdmd.rot.count(gate) || hdmd.rot.count(layer.ffn_up_exps) || hdmd.rot.count(layer.ffn_down_exps)) {
++                continue;
++            }
++            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(gate->buffer));
++            const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            if (!reg) {
++                continue;
++            }
++            const auto prepare = reinterpret_cast<prepare_fn>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_i4r_prepare"));
++            if (prepare) {
++                const size_t added = prepare(gate, layer.ffn_up_exps, layer.ffn_down_exps, i);
++                bytes += added;
++                count += added != 0;
++            }
++        }
++        LLAMA_LOG_INFO("%s: Qwen4 I4R repacked %d layers, %.2f MiB in %.2f ms\n",
++                __func__, count, bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
++    }
++
++    const char * w4a16 = std::getenv("LLAMA_MOE_FFN_QWEN4_W4A16");
+     if (arch == LLM_ARCH_QWEN4EXP && w4a16 && std::strcmp(w4a16, "1") == 0 &&
+             (!fused || std::strcmp(fused, "0") != 0)) {
+         using prepare_fn = size_t (*)(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, bool);

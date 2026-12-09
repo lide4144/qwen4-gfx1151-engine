@@ -1,0 +1,729 @@
+From 6558e56ab56e3c8857e37326bb7c82e815d18687 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 01:36:31 -0800
+Subject: [PATCH 31/42] ggml-cuda: single-launch HC decode chain + up/down
+ occupancy fixes (AR 41.7->44.1, gate 31/32; MTP fuse opt-in)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu  | 515 +++++++++++++++++----------------
+ ggml/src/ggml-cuda/dsv4-hc.cuh |   7 +-
+ ggml/src/ggml-cuda/fusion.cu   |  13 +-
+ 3 files changed, 275 insertions(+), 260 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 82cd1e3..7ae1d71 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1094,9 +1094,10 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+ // Fused Qwen4 hyper-connection decode chain (LLAMA_HIP_QWEN4_HC_FUSED=1).
+ // Adapted from gufo v0.40.0 `HcMixQ8Fused` (MIT, see NOTICE): the per-warp MGEMV lane
+ // mapping, the device-counter phase pacing and the per-unit mix epilogue. One launch runs
+-// the identity combine + grouped RMSNorm + Q8_1 quantize, a second one the HC down
+-// projection + SiLU + Q8_1 quantize + HC up projection + gated mix, replacing the eight
+-// dispatches the per-op graph needs for each HC module.
++// the identity combine + grouped RMSNorm + Q8_1 quantize (phase 0, one block per token and
++// stream), the HC down projection (split-K over the block's waves) + SiLU + Q8_1 quantize,
++// the HC up projection (kUpCols columns per item, weight reused across the batch columns)
++// and the gated mix, replacing the eight dispatches the per-op graph needs per HC module.
+ // ---------------------------------------------------------------------------------------
+ #include "vecdotq.cuh"
+ #include "unary.cuh"
+@@ -1108,6 +1109,7 @@ namespace qwen4_hc_fused {
+ struct state {
+     unsigned taken[2];   // down row items, up/mix units
+     unsigned done;       // down row items finished
++    unsigned done_post;  // (token, stream) combine+norm tasks finished
+     unsigned exited;
+     float    down[kMaxTokens * kRows];
+ };
+@@ -1147,43 +1149,57 @@ struct alignas(8) hc_bf16x4 {
+     nv_bfloat16 lane[4];
+ };
+ 
+-// combine + grouped RMSNorm + gamma + bf16 cast + Q8_1 quantize of all four streams.
+-// One block per token; the reduction reproduces dsv4_hc_post_norm_fused_f32 and the
+-// quantization reproduces quantize_q8_1<__hip_bfloat16> on the bf16 rounded stream.
+-template <bool res_bf16>
+-static __global__ void __launch_bounds__(512)
+-hc_post_norm_q8(
+-        const float * __restrict__ x,
+-        const void  * __restrict__ residual,
+-        const float * __restrict__ inject,
+-        const float * __restrict__ gamma,
+-        void        * __restrict__ dst_res,
+-        void        * __restrict__ dst_norm,
+-        block_q8_1  * __restrict__ dst_q8,
+-        int64_t inj_stride, float eps, float gate_in, float gate_out) {
+-    const int64_t t      = blockIdx.x;
+-    const int     i      = threadIdx.x;
+-    const bool    active = i < kHidden4;
+-
+-    __shared__ float gate_sh[kStreams];
+-    if (threadIdx.x < kStreams) {
+-        gate_sh[threadIdx.x] =
+-            gate_out * (1.0f / (1.0f + expf(-(gate_in * inject[t*inj_stride + threadIdx.x]))));
+-    }
+-    __syncthreads();
++// combine + RMSNorm + Q8_1 (phase 0), then down projection + SiLU + Q8_1 quantize of the
++// activation + up projection + gated mix, all in one launch. Every block waits for all
++// down rows (each row cut kDownSplit ways across the waves), rebuilds the 256 value up
++// activation in its own LDS, then takes up/mix items of kUpCols columns x 4 streams. The
++// grid is capped at the resident block count so the device-counter barriers cannot
++// deadlock, and the item counts are ~2x the grid so the tail is short.
++template <bool wq8>
++static __global__ void __launch_bounds__(kThreads)
++hc_down_up_mix(
++        const void        * __restrict__ w_down,
++        const void        * __restrict__ w_up,
++        block_q8_1        * __restrict__ xn_q8,
++        void              * __restrict__ dst_norm,
++        const float       * __restrict__ x,
++        const void        * __restrict__ residual,
++        bool               res_bf16,
++        const float       * __restrict__ gamma,
++        void              * __restrict__ dst_res,
++        const float       * __restrict__ gate_inject,
++        float             * __restrict__ inject,
++        float             * __restrict__ mixed,
++        int64_t inj_stride, int nt, float scale,
++        float gate_in, float gate_out, float eps, state * st) {
++    const int lane = (int) (threadIdx.x & 31);
++    const int wave = (int) (threadIdx.x >> 5);
++    const nv_bfloat16 * xn = reinterpret_cast<const nv_bfloat16 *>(dst_norm);
+ 
+-    float4 xv = {0.0f, 0.0f, 0.0f, 0.0f};
+-    if (active) {
+-        xv = reinterpret_cast<const float4 *>(x)[t*kHidden4 + i];
+-    }
++    __shared__ float       gate_s[kMaxTokens][kStreams][kUpCols];
++    __shared__ block_q8_1  lo_q8[kMaxTokens * kRankBlocks];
++    __shared__ nv_bfloat16 lo_bf16[kMaxTokens * kRank];
+ 
+-    extern __shared__ float s_sum[];
+-    float4 v[kStreams];
++    // ---- phase 0: identity combine + grouped RMSNorm + Q8_1 quantize, one block per
++    // (token, stream). As a standalone launch this was a single 512 thread block doing all
++    // four streams for the whole module, i.e. one CU busy for ~12 us on a four-part
++    // dependent chain of block reductions; four 256 thread blocks now take one stream each
++    // (two float4 iterations per lane), keep the per-stream arithmetic identical and remove
++    // a dispatch per module. The down phase's first counter wait (done_post) covers them.
++    if ((int) blockIdx.x < nt*kStreams) {
++        constexpr int kIters = kHidden4 / kThreads;   // 512 float4 wide, kThreads lanes
++        const int t = (int) blockIdx.x / kStreams;
++        const int h = (int) blockIdx.x - t*kStreams;
++        __shared__ float red_s[kThreads/WARP_SIZE];
++
++        float4 v[kIters];
++        float ss = 0.0f;
+ #pragma unroll
+-    for (int h = 0; h < kStreams; ++h) {
+-        const int64_t base = (t*kStreams + h)*kHidden4 + i;
+-        float4 r = {0.0f, 0.0f, 0.0f, 0.0f};
+-        if (active) {
++        for (int it = 0; it < kIters; ++it) {
++            const int i = (int) threadIdx.x + it*kThreads;
++            const float4 xv = reinterpret_cast<const float4 *>(x)[(int64_t) t*kHidden4 + i];
++            const int64_t base = ((int64_t) t*kStreams + h)*kHidden4 + i;
++            float4 r;
+             if (res_bf16) {
+                 const hc_bf16x4 rp = reinterpret_cast<const hc_bf16x4 *>(residual)[base];
+                 r = { ggml_cuda_cast<float>(rp.lane[0]), ggml_cuda_cast<float>(rp.lane[1]),
+@@ -1191,182 +1207,153 @@ hc_post_norm_q8(
+             } else {
+                 r = reinterpret_cast<const float4 *>(residual)[base];
+             }
+-        }
+-        const float w = gate_sh[h];
+-        v[h] = { xv.x*w + r.x, xv.y*w + r.y, xv.z*w + r.z, xv.w*w + r.w };
+-        if (active) {
++            const float gate = gate_out *
++                (1.0f / (1.0f + expf(-(gate_in*gate_inject[t*inj_stride + h]))));
++            v[it] = { xv.x*gate + r.x, xv.y*gate + r.y, xv.z*gate + r.z, xv.w*gate + r.w };
++            ss += v[it].x*v[it].x + v[it].y*v[it].y + v[it].z*v[it].z + v[it].w*v[it].w;
+             if (res_bf16) {
+                 reinterpret_cast<hc_bf16x4 *>(dst_res)[base] = {{
+-                    ggml_cuda_cast<nv_bfloat16>(v[h].x), ggml_cuda_cast<nv_bfloat16>(v[h].y),
+-                    ggml_cuda_cast<nv_bfloat16>(v[h].z), ggml_cuda_cast<nv_bfloat16>(v[h].w) }};
++                    ggml_cuda_cast<nv_bfloat16>(v[it].x), ggml_cuda_cast<nv_bfloat16>(v[it].y),
++                    ggml_cuda_cast<nv_bfloat16>(v[it].z), ggml_cuda_cast<nv_bfloat16>(v[it].w) }};
+             } else {
+-                reinterpret_cast<float4 *>(dst_res)[base] = v[h];
++                reinterpret_cast<float4 *>(dst_res)[base] = v[it];
+             }
+         }
+-    }
+-
+-#pragma unroll
+-    for (int h = 0; h < kStreams; ++h) {
+-        const float ss = active ? v[h].x*v[h].x + v[h].y*v[h].y + v[h].z*v[h].z + v[h].w*v[h].w : 0.0f;
+-        const float total = block_reduce<block_reduce_method::SUM, 512>(ss, s_sum);
++        // the four streams are normalized independently (same as the reference kernel)
++        const float total = block_reduce<block_reduce_method::SUM, kThreads>(ss, red_s);
+         __syncthreads();
+-        if (!active) {
+-            continue;
+-        }
+         const float inv = rsqrtf(total/kHidden + eps);
+-        const float4 g = reinterpret_cast<const float4 *>(gamma)[h*kHidden4 + i];
+-        const float4 o = { inv*v[h].x*g.x, inv*v[h].y*g.y, inv*v[h].z*g.z, inv*v[h].w*g.w };
+-        const hc_bf16x4 packed = {{
+-            ggml_cuda_cast<nv_bfloat16>(o.x), ggml_cuda_cast<nv_bfloat16>(o.y),
+-            ggml_cuda_cast<nv_bfloat16>(o.z), ggml_cuda_cast<nv_bfloat16>(o.w) }};
+-        reinterpret_cast<hc_bf16x4 *>(dst_norm)[(t*kStreams + h)*kHidden4 + i] = packed;
+-
+-        // quantize the bf16 rounded stream: one Q8_1 block per eight threads
+-        const float q0 = ggml_cuda_cast<float>(packed.lane[0]);
+-        const float q1 = ggml_cuda_cast<float>(packed.lane[1]);
+-        const float q2 = ggml_cuda_cast<float>(packed.lane[2]);
+-        const float q3 = ggml_cuda_cast<float>(packed.lane[3]);
+-        float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+-        amax = warp_reduce_max<8>(amax);
+-        const float d = amax / 127.0f;
+-        const float inv_d = amax == 0.0f ? 0.0f : 1.0f/d;
+-        const int c0 = (int) roundf(q0*inv_d);
+-        const int c1 = (int) roundf(q1*inv_d);
+-        const int c2 = (int) roundf(q2*inv_d);
+-        const int c3 = (int) roundf(q3*inv_d);
+-        const int sumi = warp_reduce_sum<8>(c0 + c1 + c2 + c3);
+-        block_q8_1 * blk = dst_q8 + (t*kStreams + h)*(kHidden/QK8_1) + (i >> 3);
+-        // one 32-bit store per thread: the four byte stores were 4x the transactions
+-        const int codes = (c0 & 0xff) | ((c1 & 0xff) << 8) | ((c2 & 0xff) << 16) | ((c3 & 0xff) << 24);
+-        reinterpret_cast<int *>(blk->qs)[i & 7] = codes;
+-        if ((i & 7) == 0) {
+-            blk->ds = make_half2(d, d*(float) sumi);
+-        }
+-    }
+-}
+-
+-// down projection (Q8_0 weights or bf16) + SiLU + Q8_1 quantize of the activation + up
+-// projection + gated mix, in one launch. The down rows are spread over the waves of the
+-// grid; every block waits for all of them, rebuilds the 256 value up activation in its own
+-// LDS, then takes up/mix units. Both phases keep several iterations of loads in flight:
+-// these rows are 8 KiB and 272 B wide, so without that the warps stall on DRAM latency.
+-template <bool wq8>
+-static __global__ void __launch_bounds__(kThreads)
+-hc_down_up_mix(
+-        const void        * __restrict__ w_down,
+-        const void        * __restrict__ w_up,
+-        const block_q8_1  * __restrict__ xn_q8,
+-        const nv_bfloat16 * __restrict__ xn,
+-        float             * __restrict__ inject,
+-        float             * __restrict__ mixed,
+-        int64_t inj_stride, int nt, float scale, state * st) {
+-    const int lane = (int) (threadIdx.x & 31);
+-    const int wave = (int) (threadIdx.x >> 5);
+-
+-    __shared__ float       gate_s[kMaxTokens][kStreams][32];
+-    __shared__ block_q8_1  lo_q8[kMaxTokens * kRankBlocks];
+-    __shared__ nv_bfloat16 lo_bf16[kMaxTokens * kRank];
+-
+-    // ---- down projection: one row per wave, rows spread over item slots
+-    for (unsigned item; (item = hc_take(&st->taken[0])) < (unsigned) kRowItems; ) {
+-        const int row = (int) item*kRowsPerItem + wave;
+-        if (row < kRows) {
+-            float acc[kMaxTokens];
+ #pragma unroll
+-            for (int t = 0; t < kMaxTokens; ++t) {
+-                acc[t] = 0.0f;
++        for (int it = 0; it < kIters; ++it) {
++            const int i = (int) threadIdx.x + it*kThreads;
++            const int64_t base = ((int64_t) t*kStreams + h)*kHidden4 + i;
++            const float4 g = reinterpret_cast<const float4 *>(gamma)[h*kHidden4 + i];
++            const float4 o = { inv*v[it].x*g.x, inv*v[it].y*g.y,
++                               inv*v[it].z*g.z, inv*v[it].w*g.w };
++            const hc_bf16x4 packed = {{
++                ggml_cuda_cast<nv_bfloat16>(o.x), ggml_cuda_cast<nv_bfloat16>(o.y),
++                ggml_cuda_cast<nv_bfloat16>(o.z), ggml_cuda_cast<nv_bfloat16>(o.w) }};
++            reinterpret_cast<hc_bf16x4 *>(dst_norm)[base] = packed;
++
++            const float q0 = ggml_cuda_cast<float>(packed.lane[0]);
++            const float q1 = ggml_cuda_cast<float>(packed.lane[1]);
++            const float q2 = ggml_cuda_cast<float>(packed.lane[2]);
++            const float q3 = ggml_cuda_cast<float>(packed.lane[3]);
++            float amax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
++            amax = warp_reduce_max<8>(amax);
++            const float d = amax / 127.0f;
++            const float inv_d = amax == 0.0f ? 0.0f : 1.0f/d;
++            const int c0 = (int) roundf(q0*inv_d);
++            const int c1 = (int) roundf(q1*inv_d);
++            const int c2 = (int) roundf(q2*inv_d);
++            const int c3 = (int) roundf(q3*inv_d);
++            const int sumi = warp_reduce_sum<8>(c0 + c1 + c2 + c3);
++            block_q8_1 * blk = xn_q8 + ((int64_t) t*kStreams + h)*(kHidden/QK8_1) + (i >> 3);
++            const int codes = (c0 & 0xff) | ((c1 & 0xff) << 8) | ((c2 & 0xff) << 16) | ((c3 & 0xff) << 24);
++            reinterpret_cast<int *>(blk->qs)[i & 7] = codes;
++            if ((i & 7) == 0) {
++                blk->ds = make_half2(d, d*(float) sumi);
+             }
+-            if (wq8) {
+-                constexpr int kPrefetch = 4;
+-                const int part = (lane & 3)*2;
+-                const block_q8_0 * wrow = reinterpret_cast<const block_q8_0 *>(w_down) +
+-                    (int64_t) row*kDimBlocks;
+-                for (int first = lane >> 2; first < kDimBlocks; first += 8*kPrefetch) {
+-                    int   v0[kPrefetch];
+-                    int   v1[kPrefetch];
+-                    int   u0[kPrefetch][kMaxTokens];
+-                    int   u1[kPrefetch][kMaxTokens];
+-                    float dw[kPrefetch];
+-                    float dx[kPrefetch][kMaxTokens];
++        }
++        hc_done(&st->done_post);
++    }
++    hc_wait(&st->done_post, nt*kStreams);
++
++    // ---- down projection: one row per item, the row's 8192 value K dim split across the
++    // block's waves. A full 8 KiB row per warp leaves only eight block loads in flight and
++    // thirty-three items for the whole grid, so the row is cut kDownSplit ways here: every
++    // warp issues one 1 KiB slice (four Q8 blocks per lane group), the partial sums meet in
++    // LDS and the row is published by the first nt threads.
++    __shared__ float down_part[kDownSplit][kMaxTokens];
++    for (unsigned item; (item = hc_take(&st->taken[0])) < (unsigned) kRows; ) {
++        const int row = (int) item;
++        float acc[kMaxTokens];
+ #pragma unroll
+-                    for (int j = 0; j < kPrefetch; ++j) {
+-                        const int kb = first + 8*j;
+-                        const bool ok = kb < kDimBlocks;
+-                        const block_q8_0 * wb = wrow + (ok ? kb : 0);
+-                        v0[j] = get_int_b2(wb->qs, part);
+-                        v1[j] = get_int_b2(wb->qs, part + 1);
+-                        dw[j] = ok ? (float) wb->d : 0.0f;
+-                        for (int t = 0; t < nt; ++t) {
+-                            const block_q8_1 * xb = xn_q8 + t*kDimBlocks + (ok ? kb : 0);
+-                            u0[j][t] = get_int_b4(xb->qs, part);
+-                            u1[j][t] = get_int_b4(xb->qs, part + 1);
+-                            dx[j][t] = ok ? __low2float(xb->ds) : 0.0f;
+-                        }
+-                    }
++        for (int t = 0; t < kMaxTokens; ++t) {
++            acc[t] = 0.0f;
++        }
++        constexpr int kSliceBlocks = kDimBlocks / kDownSplit;
++        constexpr int kSliceGroups = kSliceBlocks / 8;
++        const int first_block = wave*kSliceBlocks;
++        const int part_off = (lane & 3)*2;
++        const int grp      = lane >> 2;
++        if (wq8) {
++            const block_q8_0 * wrow = reinterpret_cast<const block_q8_0 *>(w_down) +
++                (int64_t) row*kDimBlocks + first_block;
++            int   v0[kSliceGroups];
++            int   v1[kSliceGroups];
++            float dw[kSliceGroups];
++            int   u0[kSliceGroups][kMaxTokens];
++            int   u1[kSliceGroups][kMaxTokens];
++            float dx[kSliceGroups][kMaxTokens];
+ #pragma unroll
+-                    for (int j = 0; j < kPrefetch; ++j) {
+-                        for (int t = 0; t < nt; ++t) {
+-                            int dot = ggml_cuda_dp4a(v0[j], u0[j][t], 0);
+-                            dot = ggml_cuda_dp4a(v1[j], u1[j][t], dot);
+-                            acc[t] += (dw[j]*dx[j][t]) * (float) dot;
+-                        }
+-                    }
++            for (int j = 0; j < kSliceGroups; ++j) {
++                const block_q8_0 * wb = wrow + 8*j + grp;
++                v0[j] = get_int_b2(wb->qs, part_off);
++                v1[j] = get_int_b2(wb->qs, part_off + 1);
++                dw[j] = (float) wb->d;
++                for (int t = 0; t < nt; ++t) {
++                    const block_q8_1 * xb = xn_q8 + t*kDimBlocks + first_block + 8*j + grp;
++                    u0[j][t] = get_int_b4(xb->qs, part_off);
++                    u1[j][t] = get_int_b4(xb->qs, part_off + 1);
++                    dx[j][t] = __low2float(xb->ds);
+                 }
+-            } else {
+-                constexpr int kPrefetch = 4;
+-                const int part = (lane & 3)*8;
+-                const nv_bfloat16 * wrow = reinterpret_cast<const nv_bfloat16 *>(w_down) +
+-                    (int64_t) row*kHidden;
+-                for (int first = lane >> 2; first < kHidden/32; first += 8*kPrefetch) {
+-                    float wv[kPrefetch][8];
+-                    float xv[kPrefetch][kMaxTokens][8];
+-#pragma unroll
+-                    for (int j = 0; j < kPrefetch; ++j) {
+-                        const int kb  = first + 8*j;
+-                        const bool ok = kb < kHidden/32;
+-                        const int off = (ok ? kb*32 : 0) + part;
+-#pragma unroll
+-                        for (int e = 0; e < 8; ++e) {
+-                            wv[j][e] = ggml_cuda_cast<float>(wrow[off + e]);
+-                        }
+-                        for (int t = 0; t < nt; ++t) {
+-                            const nv_bfloat16 * xb = xn + (int64_t) t*kHidden + off;
++            }
+ #pragma unroll
+-                            for (int e = 0; e < 8; ++e) {
+-                                xv[j][t][e] = ggml_cuda_cast<float>(xb[e]);
+-                            }
+-                        }
+-                    }
++            for (int j = 0; j < kSliceGroups; ++j) {
++                for (int t = 0; t < nt; ++t) {
++                    int dot = ggml_cuda_dp4a(v0[j], u0[j][t], 0);
++                    dot = ggml_cuda_dp4a(v1[j], u1[j][t], dot);
++                    acc[t] += (dw[j]*dx[j][t]) * (float) dot;
++                }
++            }
++        } else {
++            constexpr int kSliceVals = kHidden / kDownSplit;
++            const int base = wave*kSliceVals;
++            const int off  = grp*32 + (lane & 3)*8;
++            const nv_bfloat16 * wrow = reinterpret_cast<const nv_bfloat16 *>(w_down) +
++                (int64_t) row*kHidden + base;
++            float wv[8];
+ #pragma unroll
+-                    for (int j = 0; j < kPrefetch; ++j) {
+-                        for (int t = 0; t < nt; ++t) {
+-                            float s = 0.0f;
++            for (int e = 0; e < 8; ++e) {
++                wv[e] = ggml_cuda_cast<float>(wrow[off + e]);
++            }
++            for (int t = 0; t < nt; ++t) {
++                float sacc = 0.0f;
++                const nv_bfloat16 * xb = xn + (int64_t) t*kHidden + base + off;
+ #pragma unroll
+-                            for (int e = 0; e < 8; ++e) {
+-                                s += wv[j][e]*xv[j][t][e];
+-                            }
+-                            acc[t] += s;
+-                        }
+-                    }
++                for (int e = 0; e < 8; ++e) {
++                    sacc += wv[e]*ggml_cuda_cast<float>(xb[e]);
+                 }
++                acc[t] += sacc;
+             }
++        }
++        for (int t = 0; t < nt; ++t) {
++            acc[t] = warp_reduce_sum(acc[t]);
++        }
++        if (lane == 0) {
+             for (int t = 0; t < nt; ++t) {
+-                acc[t] = warp_reduce_sum(acc[t]);
++                down_part[wave][t] = acc[t];
+             }
+-            if (lane == 0) {
+-                for (int t = 0; t < nt; ++t) {
+-                    if (row < kRank) {
+-                        st->down[t*kRows + row] = acc[t];
+-                    } else {
+-                        inject[t*inj_stride + (row - kRank)] = scale*acc[t];
+-                    }
+-                }
++        }
++        __syncthreads();
++        if ((int) threadIdx.x < nt) {
++            const int t = (int) threadIdx.x;
++            float sum = 0.0f;
++#pragma unroll
++            for (int w = 0; w < kDownSplit; ++w) {
++                sum += down_part[w][t];
++            }
++            if (row < kRank) {
++                st->down[t*kRows + row] = sum;
++            } else {
++                inject[t*inj_stride + (row - kRank)] = scale*sum;
+             }
+         }
+         hc_done(&st->done);
+     }
+ 
+-    hc_wait(&st->done, kRowItems);
++    hc_wait(&st->done, kRows);
+ 
+     // ---- SiLU + quantize the down output: one warp per Q8 block, all blocks redundantly
+     for (int b = wave; b < nt*kRankBlocks; b += kWaves) {
+@@ -1388,21 +1375,25 @@ hc_down_up_mix(
+     }
+     __syncthreads();
+ 
+-    // ---- up projection + gated mix: one unit of 32 hidden values per item
+-    for (unsigned unit; (unit = hc_take(&st->taken[1])) < (unsigned) kUnits; ) {
++    // ---- up projection + gated mix: one item is kUpCols hidden columns across the four
++    // streams (32 rows); each wave owns kUpRowsPerWarp columns of one stream. The old item
++    // was 32 columns and serialized 16 rows per warp, which capped the grid at 64 blocks;
++    // this one gives the phase 4x the blocks and 4x the warps, and the mix epilogue still
++    // runs from the block's own LDS because all four streams of a column live in one item.
++    for (unsigned unit; (unit = hc_take(&st->taken[1])) < (unsigned) kUpUnits; ) {
+         const int s  = wave >> 1;
+-        const int e0 = (wave & 1)*16;
+-        const int ib = (int) unit*32 + e0;
++        const int e0 = (wave & 1)*kUpRowsPerWarp;
++        const int ib = (int) unit*kUpCols + e0;
+         if (wq8) {
+             const int kb0 = lane >> 2;
+             const int kqs = (lane & 3)*2;
+             const block_q8_0 * rows = reinterpret_cast<const block_q8_0 *>(w_up) +
+                 (int64_t) (s*kHidden + ib)*kRankBlocks;
+-            int   v0[16];
+-            int   v1[16];
+-            float dw[16];
++            int   v0[kUpRowsPerWarp];
++            int   v1[kUpRowsPerWarp];
++            float dw[kUpRowsPerWarp];
+ #pragma unroll
+-            for (int r = 0; r < 16; ++r) {
++            for (int r = 0; r < kUpRowsPerWarp; ++r) {
+                 const block_q8_0 * wr = rows + (int64_t) r*kRankBlocks + kb0;
+                 v0[r] = get_int_b2(wr->qs, kqs);
+                 v1[r] = get_int_b2(wr->qs, kqs + 1);
+@@ -1418,16 +1409,13 @@ hc_down_up_mix(
+                 dx[t] = __low2float(xb->ds);
+             }
+ #pragma unroll
+-            for (int r = 0; r < 16; ++r) {
+-                float val[kMaxTokens];
++            for (int r = 0; r < kUpRowsPerWarp; ++r) {
+                 for (int t = 0; t < nt; ++t) {
+                     int dot = ggml_cuda_dp4a(v0[r], u0[t], 0);
+                     dot = ggml_cuda_dp4a(v1[r], u1[t], dot);
+-                    val[t] = warp_reduce_sum((dw[r]*dx[t]) * (float) dot);
+-                }
+-                if (lane == 0) {
+-                    for (int t = 0; t < nt; ++t) {
+-                        gate_s[t][s][e0 + r] = val[t];
++                    const float val = warp_reduce_sum((dw[r]*dx[t]) * (float) dot);
++                    if (lane == 0) {
++                        gate_s[t][s][e0 + r] = val;
+                     }
+                 }
+             }
+@@ -1435,9 +1423,9 @@ hc_down_up_mix(
+             const int off = lane*8;
+             const nv_bfloat16 * rows = reinterpret_cast<const nv_bfloat16 *>(w_up) +
+                 (int64_t) (s*kHidden + ib)*kRank;
+-            float wv[16][8];
++            float wv[kUpRowsPerWarp][8];
+ #pragma unroll
+-            for (int r = 0; r < 16; ++r) {
++            for (int r = 0; r < kUpRowsPerWarp; ++r) {
+                 const nv_bfloat16 * wr = rows + (int64_t) r*kRank + off;
+ #pragma unroll
+                 for (int j = 0; j < 8; ++j) {
+@@ -1452,7 +1440,7 @@ hc_down_up_mix(
+                     xv[j] = ggml_cuda_cast<float>(xb[j]);
+                 }
+ #pragma unroll
+-                for (int r = 0; r < 16; ++r) {
++                for (int r = 0; r < kUpRowsPerWarp; ++r) {
+                     float sacc = 0.0f;
+ #pragma unroll
+                     for (int j = 0; j < 8; ++j) {
+@@ -1468,14 +1456,16 @@ hc_down_up_mix(
+         __syncthreads();
+         if (wave < nt) {
+             const int t = wave;
+-            const int i = (int) unit*32 + lane;
+-            float acc = 0.0f;
++            if (lane < kUpCols) {
++                const int i = (int) unit*kUpCols + lane;
++                float acc = 0.0f;
+ #pragma unroll
+-            for (int q = 0; q < kStreams; ++q) {
+-                const float g = 1.0f / (1.0f + expf(-gate_s[t][q][lane]));
+-                acc += ggml_cuda_cast<float>(xn[(int64_t) t*(kStreams*kHidden) + q*kHidden + i])*g;
++                for (int q = 0; q < kStreams; ++q) {
++                    const float g = 1.0f / (1.0f + expf(-gate_s[t][q][lane]));
++                    acc += ggml_cuda_cast<float>(xn[(int64_t) t*(kStreams*kHidden) + q*kHidden + i])*g;
++                }
++                mixed[(int64_t) t*kHidden + i] = scale*acc;
+             }
+-            mixed[(int64_t) t*kHidden + i] = scale*acc;
+         }
+         __syncthreads();
+     }
+@@ -1491,9 +1481,10 @@ hc_down_up_mix(
+     __syncthreads();
+     if (last) {
+         if (threadIdx.x == 0) {
+-            st->taken[0] = 0;
+-            st->taken[1] = 0;
+-            st->done     = 0;
++            st->taken[0]  = 0;
++            st->taken[1]  = 0;
++            st->done      = 0;
++            st->done_post = 0;
+         } else if (threadIdx.x == 1) {
+             st->exited = 0;
+         }
+@@ -1516,45 +1507,66 @@ static state * hc_state() {
+     return ptr;
+ }
+ 
+-static bool hc_fused_launch(
+-        const void * w_down, const void * w_up, bool wq8,
+-        const block_q8_1 * xn_q8, const nv_bfloat16 * xn,
+-        float * inject, float * mixed, int64_t inj_stride, int nt, float scale,
+-        cudaStream_t stream) {
++// The two phases hand work out through device counters, so every launch block must be
++// resident: a queued block would reach the reset of the counters after the resident ones
++// have already retired them. Ask the occupancy API for the resident block count and never
++// launch more than that; the phase item counts (kRows, kUpUnits) are much larger, so a
++// bigger grid only shortens the per-block item chain.
++template <bool wq8>
++static int hc_grid_blocks() {
+     static const int nblk = []() -> int {
++        int want = kUpUnits;
+         const char * env = getenv("LLAMA_HIP_QWEN4_HC_FUSED_BLOCKS");
+-        return env ? atoi(env) : 64;
++        if (env && atoi(env) > 0) {
++            want = atoi(env);
++        }
++        int occ = 0;
++        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, hc_down_up_mix<wq8>,
++                    kThreads, 0) != cudaSuccess || occ <= 0) {
++            occ = 2;
++        }
++        int cus = 0;
++        int dev = 0;
++        cudaDeviceProp prop;
++        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
++            cus = prop.multiProcessorCount;
++        }
++        if (cus <= 0) {
++            cus = 40;
++        }
++        const int resident = occ*cus;
++        const int n = want < resident ? want : resident;
++        GGML_LOG_INFO("%s: fused HC grid = %d blocks (%d resident, %d CUs, %d blocks/CU)\n",
++                "hc_fused_launch", n, resident, cus, occ);
++        return n;
+     }();
++    return nblk;
++}
++
++static bool hc_fused_launch(
++        const void * w_down, const void * w_up, bool wq8,
++        block_q8_1 * xn_q8, void * dst_norm,
++        const float * x, const void * residual, bool res_bf16, const float * gamma,
++        void * dst_res, const float * gate_inject,
++        float * inject, float * mixed, int64_t inj_stride, int nt, float scale,
++        float gate_in, float gate_out, float eps, cudaStream_t stream) {
+     state * st = hc_state();
++    int nblk = wq8 ? hc_grid_blocks<true>() : hc_grid_blocks<false>();
+     if (st == nullptr || nblk <= 0) {
+         return false;
+     }
++    // every phase-0 (token, stream) block has to be resident for its arrival spin
++    if (nblk < nt*kStreams) {
++        nblk = nt*kStreams;
++    }
+     if (wq8) {
+         hc_down_up_mix<true><<<nblk, kThreads, 0, stream>>>(
+-                w_down, w_up, xn_q8, xn, inject, mixed, inj_stride, nt, scale, st);
++                w_down, w_up, xn_q8, dst_norm, x, residual, res_bf16, gamma, dst_res,
++                gate_inject, inject, mixed, inj_stride, nt, scale, gate_in, gate_out, eps, st);
+     } else {
+         hc_down_up_mix<false><<<nblk, kThreads, 0, stream>>>(
+-                w_down, w_up, xn_q8, xn, inject, mixed, inj_stride, nt, scale, st);
+-    }
+-    return cudaGetLastError() == cudaSuccess;
+-}
+-
+-static bool hc_post_norm_launch(
+-        const float * x, const void * residual, bool res_bf16,
+-        const float * inject, const float * gamma,
+-        void * dst_res, void * dst_norm, block_q8_1 * dst_q8,
+-        int64_t inj_stride, float eps, float gate_in, float gate_out,
+-        int nt, cudaStream_t stream) {
+-    const dim3 grid(nt, 1, 1);
+-    const size_t smem = 32*sizeof(float);
+-    if (res_bf16) {
+-        hc_post_norm_q8<true><<<grid, 512, smem, stream>>>(
+-                x, residual, inject, gamma, dst_res, dst_norm, dst_q8,
+-                inj_stride, eps, gate_in, gate_out);
+-    } else {
+-        hc_post_norm_q8<false><<<grid, 512, smem, stream>>>(
+-                x, residual, inject, gamma, dst_res, dst_norm, dst_q8,
+-                inj_stride, eps, gate_in, gate_out);
++                w_down, w_up, xn_q8, dst_norm, x, residual, res_bf16, gamma, dst_res,
++                gate_inject, inject, mixed, inj_stride, nt, scale, gate_in, gate_out, eps, st);
+     }
+     return cudaGetLastError() == cudaSuccess;
+ }
+@@ -1602,7 +1614,7 @@ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+     }
+ 
+     static const bool logged = (GGML_LOG_INFO("%s: fused Qwen4 HC decode chain active "
+-            "(combine+norm+q8 / down+silu+q8+up+mix, 2 launches per HC module)\n", __func__), true);
++            "(combine+norm+q8 / down+silu+q8+up+mix, 1 launch per HC module)\n", __func__), true);
+     GGML_UNUSED(logged);
+ 
+     block_q8_1 * xn_q8 = qwen4_hc_xn_q8_scratch();
+@@ -1622,17 +1634,12 @@ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+     const float down_s = ggml_get_op_params_f32(down_scale, 0);
+     const int64_t inj_stride = inject->nb[1] / sizeof(float);
+ 
+-    if (!hc_post_norm_launch((const float *) x->data, resid->data,
+-                resid->type == GGML_TYPE_BF16, (const float *) inject->data,
+-                (const float *) gamma->data, post->data, norm->data, xn_q8,
+-                inj_stride, eps, 1.0f, gate_out, (int) nt, ctx.stream())) {
+-        return false;
+-    }
+-
+     float * inject_out = (float *) down_scale->data + kRank;
+     if (!hc_fused_launch(wq8 ? shadow_down : w_down->data, wq8 ? shadow_up : w_up->data, wq8,
+-                xn_q8, (const nv_bfloat16 *) norm->data, inject_out, (float *) mix->data,
+-                inj_stride, (int) nt, down_s, ctx.stream())) {
++                xn_q8, norm->data, (const float *) x->data, resid->data,
++                resid->type == GGML_TYPE_BF16, (const float *) gamma->data,
++                post->data, (const float *) inject->data, inject_out, (float *) mix->data,
++                inj_stride, (int) nt, down_s, 1.0f, gate_out, eps, ctx.stream())) {
+         return false;
+     }
+     return true;
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 85e08f7..bd7c97c 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -28,11 +28,12 @@ constexpr int kRank        = 256;
+ constexpr int kRows        = kRank + kStreams;         // merged down projection rows
+ constexpr int kDimBlocks   = kStreams * kHidden / QK8_0;  // 256 Q8_0 blocks of the down K dim
+ constexpr int kRankBlocks  = kRank / QK8_0;            // 8 Q8_0 blocks of the up K dim
+-constexpr int kUnits       = kHidden / 32;             // up/mix units of 32 hidden values
++constexpr int kUpCols      = 8;                        // up/mix item: hidden columns per stream
++constexpr int kUpRowsPerWarp = 4;                      // up rows (columns) one warp handles
++constexpr int kUpUnits     = kHidden / kUpCols;        // up/mix items per token
++constexpr int kDownSplit   = kThreads / 32;            // waves sharing one down row (K split)
+ constexpr int kMaxTokens   = 8;
+ constexpr int kWaves       = kThreads / 32;
+-constexpr int kRowsPerItem = kWaves;
+-constexpr int kRowItems    = (kRows + kRowsPerItem - 1) / kRowsPerItem;
+ constexpr int kHidden4     = kHidden / 4;
+ 
+ }
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 67b428b..6f480ee 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2590,6 +2590,14 @@ static bool ggml_cuda_match_qwen4_hc_decode(const ggml_cgraph * cgraph, int i, i
+     if (!enabled) {
+         return false;
+     }
++    // The MTP verify graph runs the HC modules with 2-4 columns. The up phase reuses one
++    // weight load across the columns, so it can cover that graph too, but the multi-token
++    // numerics are not yet equivalent to the per-op path (b3 PPL +4.8 %) and the speed win
++    // is prompt-dependent, so it stays opt-in behind LLAMA_HIP_QWEN4_HC_FUSED_MTP=1.
++    static const bool mtp_enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_FUSED_MTP");
++        return env != nullptr && env[0] == '1';
++    }();
+     const auto & info = ggml_cuda_info().devices[device];
+     if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+         return false;
+@@ -2624,9 +2632,8 @@ static bool ggml_cuda_match_qwen4_hc_decode(const ggml_cgraph * cgraph, int i, i
+     const ggml_tensor * gamma = mul->src[1];
+     if (!x || !resid || !gamma || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 ||
+             x->ne[0] != qwen4_hc_fused::kHidden || x->ne[2] != 1 || x->ne[3] != 1 ||
+-            // one token per module: the MTP verify graph (3 tokens) is faster with the
+-            // per-op chain, and everything else that reaches here is AR decode
+-            x->ne[1] != 1 ||
++            x->ne[1] < 1 || x->ne[1] > qwen4_hc_fused::kMaxTokens ||
++            (x->ne[1] > 1 && !mtp_enabled) ||
+             resid->ne[0] != qwen4_hc_fused::kHidden || resid->ne[1] != qwen4_hc_fused::kStreams ||
+             resid->ne[2] != x->ne[1] || resid->ne[3] != 1 ||
+             gamma->ne[0] != qwen4_hc_fused::kHidden || gamma->ne[1] != qwen4_hc_fused::kStreams) {
+-- 
+2.43.0
+

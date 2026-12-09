@@ -1,0 +1,83 @@
+From bddc5ca303b6c6d39be2712c6242e7bbdd9ac655 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 19:46:39 -0800
+Subject: [PATCH 02/42] ggml-cuda: vectorized top-8 MoE weighted reduction for
+ qwen4exp (pp8192 +3.1%)
+
+---
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu | 52 ++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 11ec584..7f67635 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -24,6 +24,41 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
+     dst[token * n_embd + col] = sum;
+ }
+ 
++#if defined(GGML_USE_HIP)
++static __global__ void moe_weighted_reduction_top8_f32(const float4 * __restrict__ experts,
++                                                       const float *  __restrict__ weights,
++                                                       float4 *       __restrict__ dst,
++                                                       const int64_t   vectors_per_row) {
++    constexpr int top_k = 8;
++    const int64_t token = blockIdx.x;
++    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
++    if (col >= vectors_per_row) {
++        return;
++    }
++
++    const int64_t first_row = token * top_k;
++    const float4 * rows = experts + first_row * vectors_per_row + col;
++    const float * route = weights + first_row;
++    const float4 first = rows[0];
++    const float first_weight = route[0];
++    float4 sum = make_float4(first.x * first_weight, first.y * first_weight,
++                             first.z * first_weight, first.w * first_weight);
++
++    // Round the slot-0 product first, then match the scalar HIP kernel's FMA order.
++    // Explicit fmaf prevents contraction from choosing the slot-0 product after unrolling.
++#pragma unroll
++    for (int expert = 1; expert < top_k; ++expert) {
++        const float4 value = rows[expert * vectors_per_row];
++        const float weight = route[expert];
++        sum.x = fmaf(value.x, weight, sum.x);
++        sum.y = fmaf(value.y, weight, sum.y);
++        sum.z = fmaf(value.z, weight, sum.z);
++        sum.w = fmaf(value.w, weight, sum.w);
++    }
++    dst[token * vectors_per_row + col] = sum;
++}
++#endif
++
+ static void launch_moe_weighted_reduction(const float * experts,
+                                           const float * expert_scale,
+                                           const float * weights,
+@@ -57,6 +92,23 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+     cudaStream_t  stream        = ctx.stream();
+ 
++#if defined(GGML_USE_HIP)
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    constexpr int vector_width = sizeof(float4) / sizeof(float);
++    if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && n_expert_used == 8 && n_tokens >= 128 &&
++            expert_scale == nullptr && n_embd % vector_width == 0 &&
++            reinterpret_cast<uintptr_t>(experts->data) % alignof(float4) == 0 &&
++            reinterpret_cast<uintptr_t>(dst->data) % alignof(float4) == 0) {
++        constexpr int threads = 128;
++        const int64_t vectors_per_row = n_embd / vector_width;
++        const dim3 blocks(n_tokens, (vectors_per_row + threads - 1) / threads);
++        moe_weighted_reduction_top8_f32<<<blocks, threads, 0, stream>>>(
++            (const float4 *) experts->data, (const float *) weights->data, (float4 *) dst->data, vectors_per_row);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++#endif
++
+     launch_moe_weighted_reduction((const float *) experts->data,
+                                   expert_scale ? (const float *) expert_scale->data : nullptr,
+                                   (const float *) weights->data,
+-- 
+2.43.0
+

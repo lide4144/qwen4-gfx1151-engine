@@ -1,0 +1,195 @@
+From cca47b8266a4baa2d3ed7ec81e2e2848dbd5e037 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 21:26:07 -0800
+Subject: [PATCH 06/42] ggml-cuda: fuse Qwen4 HC post scatter (2.5k fewer
+ dispatches, exact parity)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu  | 78 ++++++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/dsv4-hc.cuh |  2 +-
+ ggml/src/ggml-cuda/fusion.cu   | 32 ++++++++++++++
+ 3 files changed, 108 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 2d0b3cf..972dc88 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -145,6 +145,56 @@ static __global__ void dsv4_hc_pre_f32(
+     dst[i0*sd0 + it*sd1] = scale * sum;
+ }
+ 
++#if defined(GGML_USE_HIP)
++// Each block works on one embedding tile from one token.
++static __global__ void dsv4_hc_pre_gated_hip_f32(
++        const float * x, const float * gate, float * dst, int64_t n_embd, float scale) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t token = blockIdx.y;
++    if (i >= n_embd) {
++        return;
++    }
++
++    const int64_t offset = token * DSV4_HC * n_embd + i;
++    float sum = 0.0f;
++#pragma unroll
++    for (int h = 0; h < DSV4_HC; ++h) {
++        const int64_t j = offset + h * n_embd;
++        const float weight = 1.0f / (1.0f + expf(-gate[j]));
++        sum += x[j] * weight;
++    }
++    dst[token * n_embd + i] = scale * sum;
++}
++
++template <bool gated>
++static __global__ void dsv4_hc_post_identity_hip_f32(
++        const float * x, const float * residual, const float * post, float * dst,
++        int64_t n_embd, int64_t post_stride, float gate_scale_in, float gate_scale_out) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t token = blockIdx.y;
++    __shared__ float weights[DSV4_HC];
++    if (threadIdx.x < DSV4_HC) {
++        float weight = post[token * post_stride + threadIdx.x];
++        if constexpr (gated) {
++            weight = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * weight))));
++        }
++        weights[threadIdx.x] = weight;
++    }
++    __syncthreads();
++    if (i >= n_embd) {
++        return;
++    }
++
++    const float value = x[token * n_embd + i];
++    const int64_t offset = token * DSV4_HC * n_embd + i;
++#pragma unroll
++    for (int h = 0; h < DSV4_HC; ++h) {
++        const int64_t j = offset + h * n_embd;
++        dst[j] = value * weights[h] + residual[j];
++    }
++}
++#endif
++
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+ template <bool has_comb, bool gated>
+ static __global__ void dsv4_hc_post_f32(
+@@ -265,6 +315,16 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+ 
+     const int block_size = 256;
++#if defined(GGML_USE_HIP)
++    if (gated && hc == DSV4_HC && n_tokens <= 65535 &&
++            ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst)) {
++        const dim3 grid_dims((n_embd + block_size - 1) / block_size, n_tokens, 1);
++        const ggml_cuda_kernel_launch_params launch_params(grid_dims, dim3(block_size), 0, ctx.stream());
++        ggml_cuda_kernel_launch(dsv4_hc_pre_gated_hip_f32, launch_params,
++                (const float *) x->data, (const float *) weights->data, (float *) dst->data, n_embd, scale);
++        return;
++    }
++#endif
+     const int64_t nr = n_embd * n_tokens;
+     const dim3 block_dims(block_size, 1, 1);
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+@@ -287,10 +347,11 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const ggml_tensor * comb     = dst->src[3];
+ 
+     // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
+-    const bool          gated = gate_scale_in != nullptr;
+-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
++    const bool          gated = gate_scale_out != nullptr;
++    const ggml_tensor * post  = gate_scale_in ? gate_scale_in->src[0] :
++        gated ? gate_scale_out->src[0]->src[0] : dst->src[2];
+ 
+-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
++    const float gate_in  = gate_scale_in ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+     const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+ 
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+@@ -313,6 +374,17 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const int64_t hc       = residual->ne[1];
+ 
+     const int block_size = 256;
++#if defined(GGML_USE_HIP)
++    if (!comb && hc == DSV4_HC && n_tokens <= 65535 && nbp0 == sizeof(float) &&
++            ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst)) {
++        const dim3 grid_dims((n_embd + block_size - 1) / block_size, n_tokens, 1);
++        const ggml_cuda_kernel_launch_params launch_params(grid_dims, dim3(block_size), 0, ctx.stream());
++        auto kernel = gated ? dsv4_hc_post_identity_hip_f32<true> : dsv4_hc_post_identity_hip_f32<false>;
++        ggml_cuda_kernel_launch(kernel, launch_params, (const float *) x->data, (const float *) residual->data,
++                (const float *) post->data, (float *) dst->data, n_embd, nbp1 / sizeof(float), gate_in, gate_out);
++        return;
++    }
++#endif
+     const int64_t nr = n_embd * hc * n_tokens;
+     const dim3 block_dims(block_size, 1, 1);
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 1885e76..8acf0dc 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -3,6 +3,6 @@
+ 
+ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+-// gate_scale_in/gate_scale_out: the SCALE nodes of a fused SCALE -> SIGMOID -> SCALE chain feeding src[2]
++// Optional input SCALE and required output SCALE of the fused sigmoid gate feeding src[2].
+ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 93d2670..ce5afe8 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1025,6 +1025,23 @@ static bool ggml_cuda_match_moe_weighted_reduction(
+ }
+ 
+ 
++#if defined(GGML_USE_HIP)
++static bool ggml_cuda_match_hc_post_gate(const ggml_cgraph * cgraph, int i) {
++    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 })) {
++        return false;
++    }
++
++    const ggml_tensor * sigmoid = cgraph->nodes[i];
++    const ggml_tensor * scale = cgraph->nodes[i + 1];
++    const ggml_tensor * post = cgraph->nodes[i + 2];
++    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
++           ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}}) &&
++           sigmoid->src[0]->type == GGML_TYPE_F32 &&
++           ggml_get_op_params_f32(scale, 1) == 0.0f &&
++           post->src[3] == nullptr;
++}
++#endif
++
+ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                                int                                       node_idx,
+                                std::initializer_list<enum ggml_op>       ops,
+@@ -2553,6 +2570,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 1;
+     }
+ 
++#if defined(GGML_USE_HIP)
++    if (ggml_cuda_match_hc_post_gate(cgraph, i)) {
++        const int out_nodes[] = { i + 2 };
++        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
++            ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
++            return 2;
++        }
++    }
++#endif
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
+         return 3;
+@@ -2602,6 +2629,11 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+         }
+     }
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
++#if defined(GGML_USE_HIP)
++        if (ggml_cuda_match_hc_post_gate(cgraph, i)) {
++            add_alloc_deps(i, i + 2);
++        }
++#endif
+         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+             ggml_tensor * glu  = cgraph->nodes[i + 2];
+-- 
+2.43.0
+

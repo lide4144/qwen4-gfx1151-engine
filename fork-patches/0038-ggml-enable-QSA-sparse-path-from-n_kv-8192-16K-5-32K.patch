@@ -1,0 +1,26 @@
+From 8a7da66d414aaff9c9a9af888f1eff0ef3bd839d Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 13:54:46 -0800
+Subject: [PATCH 38/42] ggml: enable QSA sparse path from n_kv>=8192 (16K +5%,
+ 32K +8.5%, 8K unchanged; quality parity with baseline)
+
+---
+ src/models/qwen4exp.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 0579449..b2c9e02 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1028,7 +1028,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         }
+     }
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+-        inp_kpool->n_kv >= 16384 && n_tokens >= tile_q && n_tokens % tile_q == 0;
++        inp_kpool->n_kv >= 8192 && n_tokens >= tile_q && n_tokens % tile_q == 0;
+ 
+     // Phase 2c: fused indexer + exact top-k. The score matrix is not built and the top-k runs inside
+     // the indexer op, which saves the [n_pool, n_tokens] write plus the radix read passes. Works only
+-- 
+2.43.0
+

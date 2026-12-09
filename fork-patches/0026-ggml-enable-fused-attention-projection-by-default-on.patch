@@ -1,0 +1,26 @@
+From 1dd64f7483a696efebfd04af9baf2cd99f93a64e Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Mon, 7 Dec 2026 05:54:34 -0800
+Subject: [PATCH 26/42] ggml: enable fused attention projection by default on
+ gfx1151 (pp8192 1814, pp32K 1520)
+
+---
+ src/models/qwen4exp.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 84781dd..4a63831 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -355,7 +355,7 @@ static bool qwen4_attn_proj_fused_enabled(const llama_hparams & hparams, const l
+         const llama_rope_params & rp, const ggml_tensor * cur, ggml_backend_dev_t dev) {
+     static const bool enabled = []() {
+         const char * v = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_FUSED");
+-        return v && v[0] == '1';
++        return v == nullptr || v[0] == '1';  // default on, =0 disables
+     }();
+     if (!enabled || !cur || cur->ne[1] < 512 || cur->ne[1] % 512 != 0) {
+         return false;
+-- 
+2.43.0
+

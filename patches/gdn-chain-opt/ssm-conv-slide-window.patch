@@ -1,0 +1,162 @@
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index 9f58473..300c6bc 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -208,63 +208,122 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+ }
+ 
+ #ifdef GGML_USE_HIP
+-template <int K, int C_TILE, int T_TILE>
+-static __global__ void ssm_conv_long_token_split_f32(
++// Prefill convolution used to route every element through a shared 36x128 tile and then read it back
++// with a scalar 4-byte stride: at pp8192 that is ~104 ms/pass for 16 GFLOP, i.e. latency bound on the
++// staging loop, not bandwidth bound. This version keeps a sliding raw window in registers, reads and
++// writes one float4 per thread per token, and needs no shared memory at all (so occupancy is not
++// limited by LDS). Each x element is read once and reused by the four taps of the following tokens.
++template <int K, int VEC, int THREADS, int T_TILE>
++static __global__ void ssm_conv_slide_f32(
+         const float * __restrict__ state, const float * __restrict__ x,
+         const float * __restrict__ w, float * __restrict__ dst,
+         int channels, int tokens, size_t x_nb1, size_t x_nb2) {
+     constexpr int history = K - 1;
+-    const int c = blockIdx.y * C_TILE + threadIdx.x;
+-    const int t = blockIdx.z * T_TILE;
+-    const int n = min(T_TILE, tokens - t);
+-    const int seq = blockIdx.x;
+-    const float * xs = x + seq * x_nb2;
+-    const float * past = state + (size_t(seq) * channels + c) * history;
+-    float * out = dst + (size_t(seq) * tokens + t) * channels + c;
+-    const float * weight = w + c * K;
+-
+-    // The tile is time-major so each wave loads adjacent channels from x.
+-    __shared__ float tile[T_TILE + history][C_TILE];
++    const int cvec = (blockIdx.y * THREADS + threadIdx.x) * VEC;
++    const int seq  = blockIdx.x;
++    const int t0   = blockIdx.z * T_TILE;
++    const int n    = min(T_TILE, tokens - t0);
++    if (cvec >= channels || n <= 0) {
++        return;
++    }
++    const float * xs   = x + seq * x_nb2;
++    const float * past = state + (size_t(seq) * channels + cvec) * history;
++    float *       out  = dst + (size_t(seq) * tokens + t0) * channels + cvec;
++
++    float taps[VEC][K];
++#pragma unroll
++    for (int i = 0; i < VEC; ++i) {
+ #pragma unroll
+-    for (int i = 0; i < T_TILE + history; ++i) {
+-        const int pos = t + i - history;
+-        if (pos < 0) {
+-            tile[i][threadIdx.x] = past[pos + history];
+-        } else if (pos < tokens) {
+-            tile[i][threadIdx.x] = xs[pos * x_nb1 + c];
++        for (int j = 0; j < K; ++j) {
++            taps[i][j] = w[(cvec + i) * K + j];
+         }
+     }
+ 
+-    float taps[K];
++    // raw[K] holds the taps of one channel for the window ending at the token being produced
++    float raw[K][VEC];
++#pragma unroll
++    for (int j = 0; j < history; ++j) {
++        const int src = t0 - history + j;
++        if (src < 0) {
+ #pragma unroll
+-    for (int j = 0; j < K; ++j) {
+-        taps[j] = weight[j];
++            for (int i = 0; i < VEC; ++i) {
++                raw[j][i] = past[i * history + src + history];
++            }
++        } else {
++            const float4 v = *reinterpret_cast<const float4 *>(xs + (size_t) src * x_nb1 + cvec);
++            raw[j][0] = v.x; raw[j][1] = v.y; raw[j][2] = v.z; raw[j][3] = v.w;
++        }
+     }
+ 
+-    for (int i = 0; i < n; ++i) {
+-        float sumf = 0.0f;
++    for (int t = 0; t < n; ++t) {
++        const int src = t0 + t;
++        if (src < tokens) {
++            const float4 v = *reinterpret_cast<const float4 *>(xs + (size_t) src * x_nb1 + cvec);
++            raw[history][0] = v.x; raw[history][1] = v.y;
++            raw[history][2] = v.z; raw[history][3] = v.w;
++        } else {
+ #pragma unroll
+-        for (int j = 0; j < K; ++j) {
+-            sumf += tile[i + j][threadIdx.x] * taps[j];
++            for (int i = 0; i < VEC; ++i) {
++                raw[history][i] = 0.0f;
++            }
++        }
++        float acc[VEC];
++#pragma unroll
++        for (int i = 0; i < VEC; ++i) {
++            float sumf = 0.0f;
++#pragma unroll
++            for (int j = 0; j < K; ++j) {
++                sumf += raw[j][i] * taps[i][j];
++            }
++            acc[i] = ggml_cuda_op_silu_single(sumf);
++        }
++        *reinterpret_cast<float4 *>(out + (size_t) t * channels) =
++            make_float4(acc[0], acc[1], acc[2], acc[3]);
++#pragma unroll
++        for (int j = 0; j < history; ++j) {
++#pragma unroll
++            for (int i = 0; i < VEC; ++i) {
++                raw[j][i] = raw[j + 1][i];
++            }
+         }
+-        sumf += 0.0f;
+-        out[size_t(i) * channels] = ggml_cuda_op_silu_single(sumf);
+     }
+ }
+ 
+ void ggml_cuda_op_ssm_conv_split(ggml_backend_cuda_context & ctx, const ggml_tensor * state,
+                                  const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst) {
+-    constexpr int channels_per_block = 128;
++    // 128 threads x 4 channels = 512 channels per block; a block walks 32 tokens with its window in
++    // registers. No LDS, so occupancy is set by registers alone.
++    constexpr int channels_per_thread = 4;
+     constexpr int tokens_per_block = 32;
+     const int channels = x->ne[0];
+     const int tokens = x->ne[1];
+-    const dim3 blocks(x->ne[2], channels / channels_per_block, (tokens + tokens_per_block - 1) / tokens_per_block);
++    // 32/64/128 threads per block keeps the float4 window in bounds for any channel count that the
++    // concat+conv fusion accepts (a multiple of 128).
++    const int threads = channels % 512 == 0 ? 128 : (channels % 256 == 0 ? 64 : 32);
++    const int channels_per_block = threads * channels_per_thread;
++    const dim3 blocks(x->ne[2], (channels + channels_per_block - 1) / channels_per_block,
++                      (tokens + tokens_per_block - 1) / tokens_per_block);
+     const auto launch = [&](auto width) {
+-        ssm_conv_long_token_split_f32<decltype(width)::value, channels_per_block, tokens_per_block>
+-            <<<blocks, channels_per_block, 0, ctx.stream()>>>(
+-                static_cast<const float *>(state->data), static_cast<const float *>(x->data),
+-                static_cast<const float *>(w->data), static_cast<float *>(dst->data),
+-                channels, tokens, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float));
++        constexpr int W = decltype(width)::value;
++        if (threads == 128) {
++            ssm_conv_slide_f32<W, channels_per_thread, 128, tokens_per_block>
++                <<<blocks, 128, 0, ctx.stream()>>>(
++                    static_cast<const float *>(state->data), static_cast<const float *>(x->data),
++                    static_cast<const float *>(w->data), static_cast<float *>(dst->data),
++                    channels, tokens, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float));
++        } else if (threads == 64) {
++            ssm_conv_slide_f32<W, channels_per_thread, 64, tokens_per_block>
++                <<<blocks, 64, 0, ctx.stream()>>>(
++                    static_cast<const float *>(state->data), static_cast<const float *>(x->data),
++                    static_cast<const float *>(w->data), static_cast<float *>(dst->data),
++                    channels, tokens, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float));
++        } else {
++            ssm_conv_slide_f32<W, channels_per_thread, 32, tokens_per_block>
++                <<<blocks, 32, 0, ctx.stream()>>>(
++                    static_cast<const float *>(state->data), static_cast<const float *>(x->data),
++                    static_cast<const float *>(w->data), static_cast<float *>(dst->data),
++                    channels, tokens, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float));
++        }
+     };
+     switch (w->ne[0]) {
+         case 2: launch(std::integral_constant<int, 2>{}); break;

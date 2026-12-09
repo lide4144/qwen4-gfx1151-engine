@@ -1,0 +1,297 @@
+From f6fdea28d49ac77294b64f211ac793be0d6ad04a Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sat, 5 Dec 2026 15:21:16 -0800
+Subject: [PATCH 11/42] ggml-cuda: fuse Qwen4 HC pre/post with bf16 casts
+ (pp8192 +2.0-2.4%, bit-exact PPL/greedy)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu  | 116 ++++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/dsv4-hc.cuh |   7 +-
+ ggml/src/ggml-cuda/fusion.cu   |  80 +++++++++++++++++++++++
+ 3 files changed, 200 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index c926406..621611c 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1,5 +1,6 @@
+ #include "common.cuh"
+ #include "dsv4-hc.cuh"
++#include "convert.cuh"
+ 
+ 
+ static constexpr int DSV4_HC = 4;
+@@ -234,6 +235,73 @@ static __global__ void dsv4_hc_pre_gated_vec2_f32(
+     reinterpret_cast<float2 *>(dst)[token * n_embd2 + i] = o;
+ }
+ 
++// The 2048-wide Qwen4 mixer has 512 float4s per token. Keep the
++// four gate products in stream order, matching the vec2 kernel.
++struct alignas(8) qwen4_hc_bf16x4 {
++    nv_bfloat16 lane[4];
++};
++
++static __global__ void qwen4_hc_pre_gated_bf16(
++        const float4 * __restrict__ x, const qwen4_hc_bf16x4 * __restrict__ gate,
++        float4 * __restrict__ dst, float scale) {
++    constexpr int width = 2048 / 4;
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    const int token = blockIdx.y;
++    const int offset = token * DSV4_HC * width + i;
++    float4 sum = {};
++#pragma unroll
++    for (int h = 0; h < DSV4_HC; ++h) {
++        const float4 v = x[offset + h * width];
++        const auto packed = gate[offset + h * width];
++        const float4 g = {
++            ggml_cuda_cast<float>(packed.lane[0]), ggml_cuda_cast<float>(packed.lane[1]),
++            ggml_cuda_cast<float>(packed.lane[2]), ggml_cuda_cast<float>(packed.lane[3]),
++        };
++        sum.x += v.x * (1.0f / (1.0f + expf(-g.x)));
++        sum.y += v.y * (1.0f / (1.0f + expf(-g.y)));
++        sum.z += v.z * (1.0f / (1.0f + expf(-g.z)));
++        sum.w += v.w * (1.0f / (1.0f + expf(-g.w)));
++    }
++    dst[token * width + i] = {scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w};
++}
++
++// One block handles one token and stream. This keeps the original
++// 512-lane reduction tree and allows all four streams to reduce independently.
++static __global__ void qwen4_hc_post_stream_norm_f32(
++        const float4 * __restrict__ x, const float4 * __restrict__ residual,
++        const float * __restrict__ post, const float4 * __restrict__ gamma,
++        float4 * __restrict__ dst_res, float4 * __restrict__ dst_norm,
++        qwen4_hc_bf16x4 * __restrict__ dst_bf16,
++        int64_t post_stride, float eps, float gate_scale_in, float gate_scale_out) {
++    constexpr int width = 2048 / 4;
++    const int token = blockIdx.x;
++    const int h = blockIdx.y;
++    const int i = threadIdx.x;
++    const int offset = (token * DSV4_HC + h) * width + i;
++
++    __shared__ float gate;
++    __shared__ float partials[width / WARP_SIZE];
++    if (i == 0) {
++        gate = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * post[token * post_stride + h]))));
++    }
++    const float4 v = x[token * width + i];
++    const float4 r = residual[offset];
++    const float4 g = gamma[h * width + i];
++    __syncthreads();
++    const float w = gate;
++    const float4 s = {v.x * w + r.x, v.y * w + r.y, v.z * w + r.z, v.w * w + r.w};
++    dst_res[offset] = s;
++    const float sum = s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
++    const float total = block_reduce<block_reduce_method::SUM, width>(sum, partials);
++    const float inv = rsqrtf(total / 2048.0f + eps);
++    const float4 norm = {inv * s.x * g.x, inv * s.y * g.y, inv * s.z * g.z, inv * s.w * g.w};
++    dst_norm[offset] = norm;
++    dst_bf16[offset] = {{
++        ggml_cuda_cast<nv_bfloat16>(norm.x), ggml_cuda_cast<nv_bfloat16>(norm.y),
++        ggml_cuda_cast<nv_bfloat16>(norm.z), ggml_cuda_cast<nv_bfloat16>(norm.w),
++    }};
++}
++
+ // Identity HC combine fused with the grouped RMSNorm * gamma that consumes it: one block per token,
+ // one float4 of a stream per thread. Both the combined residual (S) and the normalized output are
+ // written, so the 4 residual streams are read and written only once. The reduction reproduces
+@@ -523,9 +591,38 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             gate_in, gate_out);
+ }
+ 
++#if defined(GGML_USE_HIP)
++// Match the existing hipBLAS BF16 input/output contract, including FP32
++// accumulation. The rounded output can be consumed directly by an HC kernel.
++static void qwen4_hc_bf16_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
++        const nv_bfloat16 * input, nv_bfloat16 * output) {
++    const ggml_tensor * weight = mm->src[0];
++    const float alpha = 1.0f;
++    const float beta = 0.0f;
++    CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
++            mm->ne[0], mm->ne[1], weight->ne[0],
++            &alpha, weight->data, CUDA_R_16BF, weight->ne[0],
++            input, CUDA_R_16BF, weight->ne[0], &beta, output, CUDA_R_16BF, mm->ne[0],
++            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++}
++
++void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix) {
++    const ggml_tensor * input = up->src[1];
++    ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(), ggml_nelements(input));
++    ggml_cuda_pool_alloc<nv_bfloat16> gate(ctx.pool(), ggml_nelements(up));
++    ggml_get_to_bf16_cuda(GGML_TYPE_F32)(input->data, activation.get(), ggml_nelements(input), ctx.stream());
++    qwen4_hc_bf16_gemm(ctx, up, activation.get(), gate.get());
++
++    const ggml_cuda_kernel_launch_params launch_params(dim3(2, mix->ne[1]), dim3(256), 0, ctx.stream());
++    ggml_cuda_kernel_launch(qwen4_hc_pre_gated_bf16, launch_params,
++            (const float4 *) mix->src[0]->data, (const qwen4_hc_bf16x4 *) gate.get(),
++            (float4 *) mix->data, ggml_get_op_params_f32(mix, 0));
++}
++#endif
++
+ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_dst,
+         ggml_tensor * norm_dst, const ggml_tensor * gamma, float eps,
+-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
++        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, ggml_tensor * down) {
+ #if defined(GGML_USE_HIP)
+     const ggml_tensor * x        = post_dst->src[0];
+     const ggml_tensor * residual = post_dst->src[1];
+@@ -545,6 +642,21 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+     const int64_t n_tokens    = x->ne[1];
+     const int64_t post_stride = post->nb[1] / sizeof(float);
+ 
++    if (down) {
++        GGML_ASSERT(gated && n_embd == 2048 && n_tokens >= 128);
++        const ggml_cuda_kernel_launch_params launch_params(
++                dim3(n_tokens, DSV4_HC), dim3(512), 0, ctx.stream());
++        ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(), ggml_nelements(norm_dst));
++        ggml_cuda_pool_alloc<nv_bfloat16> result(ctx.pool(), ggml_nelements(down));
++        ggml_cuda_kernel_launch(qwen4_hc_post_stream_norm_f32, launch_params,
++                (const float4 *) x->data, (const float4 *) residual->data, (const float *) post->data,
++                (const float4 *) gamma->data, (float4 *) post_dst->data, (float4 *) norm_dst->data,
++                (qwen4_hc_bf16x4 *) activation.get(), post_stride, eps, gate_in, gate_out);
++        qwen4_hc_bf16_gemm(ctx, down, activation.get(), result.get());
++        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(result.get(), (float *) down->data, ggml_nelements(down), ctx.stream());
++        return;
++    }
++
+     const dim3 block_dims(512, 1, 1);
+     const dim3 grid_dims(n_tokens, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 32 * sizeof(float), ctx.stream());
+@@ -554,6 +666,6 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+             (const float *) gamma->data, (float *) post_dst->data, (float *) norm_dst->data,
+             (int) n_embd, post_stride, eps, gate_in, gate_out);
+ #else
+-    GGML_UNUSED_VARS(ctx, post_dst, norm_dst, gamma, eps, gate_scale_in, gate_scale_out);
++    GGML_UNUSED_VARS(ctx, post_dst, norm_dst, gamma, eps, gate_scale_in, gate_scale_out, down);
+ #endif
+ }
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 72adb00..d120474 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -9,4 +9,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ // identity post combine + grouped RMSNorm(gamma) in one kernel; writes post_dst and norm_dst
+ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_dst,
+         ggml_tensor * norm_dst, const ggml_tensor * gamma, float eps,
+-        const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
++        const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr,
++        ggml_tensor * down = nullptr);
++
++#if defined(GGML_USE_HIP)
++void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix);
++#endif
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 6101246..829fa65 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -6,6 +6,7 @@
+ #include "gated_delta_net.cuh"
+ #include "inkling2.cuh"
+ #include "im2col.cuh"
++#include "mmf.cuh"
+ #include "mmq.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+@@ -2143,6 +2144,69 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+ }
+ 
+ #if defined(GGML_USE_HIP)
++// The two HC projections use BF16 weights and the native BF16-output BLAS
++// path. Honor precision overrides and leave all other matmul dispatches alone.
++static bool ggml_cuda_qwen4_hc_bf16_projection(
++        const ggml_tensor * mm, int device, int input_width, int output_width) {
++    const auto & info = ggml_cuda_info().devices[device];
++    if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") ||
++        mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 ||
++        mm->ne[0] != output_width || mm->ne[1] < 128 || mm->ne[1] > 65535 ||
++        !ggml_is_matrix(mm) || !ggml_is_contiguous(mm) ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
++        ggml_prec_get_acc(mm) != GGML_PREC_UNDEFINED || ggml_prec_get_src(mm, 1) != GGML_PREC_UNDEFINED) {
++        return false;
++    }
++
++    const ggml_tensor * weight = mm->src[0];
++    const ggml_tensor * input = mm->src[1];
++    return weight->type == GGML_TYPE_BF16 && input->type == GGML_TYPE_F32 &&
++        ggml_is_matrix(weight) && ggml_is_matrix(input) &&
++        ggml_is_contiguous(weight) && ggml_is_contiguous(input) &&
++        weight->ne[0] == input_width && input->ne[0] == input_width &&
++        !ggml_cuda_should_use_mmvf(weight, input->type, info.cc, info.warp_size, mm->ne[1], false) &&
++        !ggml_cuda_should_use_mmf(weight->type, info.cc, info.warp_size, weight->ne, weight->nb, mm->ne[1], false);
++}
++
++static bool ggml_cuda_match_qwen4_hc_gate_mix(const ggml_cgraph * cgraph, int i, int device) {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_PRE_BF16");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled || i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT ||
++        cgraph->nodes[i + 2]->op != GGML_OP_DSV4_HC_PRE ||
++        !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i + 2 }) ||
++        !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 1, 1}})) {
++        return false;
++    }
++    const ggml_tensor * mix = cgraph->nodes[i + 2];
++    const ggml_tensor * x = mix->src[0];
++    return ggml_get_op_params_i32(mix, 1) != 0 && mix->type == GGML_TYPE_F32 &&
++        x->type == GGML_TYPE_F32 && x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 &&
++        ggml_is_contiguous(x) && ggml_is_contiguous(mix) &&
++        ggml_cuda_qwen4_hc_bf16_projection(cgraph->nodes[i], device, 256, 8192);
++}
++
++static bool ggml_cuda_match_qwen4_hc_norm_projection(const ggml_cgraph * cgraph, int i, int device) {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_POST_BF16");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled || i + 7 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * post = cgraph->nodes[i + 2];
++    const ggml_tensor * flat = cgraph->nodes[i + 5];
++    // The gated mix views the flattened normalization in its original
++    // stream shape. Its metadata node can precede the down projection.
++    const ggml_tensor * streams = cgraph->nodes[i + 6];
++    const ggml_tensor * down = cgraph->nodes[i + 7];
++    return post->src[0]->ne[0] == 2048 && flat->op == GGML_OP_RESHAPE && flat->src[0] == cgraph->nodes[i + 4] &&
++        streams->op == GGML_OP_RESHAPE && streams->src[0] == flat &&
++        down->op == GGML_OP_MUL_MAT && down->src[1] == flat &&
++        ggml_cuda_qwen4_hc_bf16_projection(down, device, 8192, 260);
++}
++
+ // fallback for a graph where the SCALE -> SIGMOID -> SCALE gate chain is not fused into the post: the post is
+ // a DSV4_HC_POST followed by the grouped RMSNorm * gamma.
+ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+@@ -2211,6 +2275,15 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ #if defined(GGML_USE_HIP)
++    if (ggml_cuda_match_qwen4_hc_gate_mix(cgraph, i, cuda_ctx->device)) {
++        const int out = i + 2;
++        const ggml_tensor * mix = cgraph->nodes[out];
++        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1) &&
++            ((reinterpret_cast<uintptr_t>(mix->data) | reinterpret_cast<uintptr_t>(mix->src[0]->data)) & 15) == 0) {
++            ggml_cuda_op_qwen4_hc_gate_mix(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[out]);
++            return 2;
++        }
++    }
+     if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+@@ -2738,6 +2811,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             const ggml_tensor * norm = cgraph->nodes[i + 3];
+             float eps = 0.0f;
+             memcpy(&eps, norm->op_params, sizeof(float));
++            // The two intervening reshapes only change metadata. The down
++            // projection runs in its original order, with a separate BF16 input.
++            if (ggml_cuda_match_qwen4_hc_norm_projection(cgraph, i, cuda_ctx->device)) {
++                ggml_cuda_op_dsv4_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 4],
++                        cgraph->nodes[i + 4]->src[1], eps, nullptr, cgraph->nodes[i + 1], cgraph->nodes[i + 7]);
++                return 7;
++            }
+             ggml_cuda_op_dsv4_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 4],
+                     cgraph->nodes[i + 4]->src[1], eps, nullptr, cgraph->nodes[i + 1]);
+             return 4;
+-- 
+2.43.0
+

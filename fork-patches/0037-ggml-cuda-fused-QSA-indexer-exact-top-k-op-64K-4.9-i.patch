@@ -1,0 +1,1398 @@
+From 42914369aa5b7fbff1fb9f1d35c59afb16b243ec Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 13:18:47 -0800
+Subject: [PATCH 37/42] ggml-cuda: fused QSA indexer+exact top-k op (64K +4.9%;
+ indexer/select -56%, bit-exact selection)
+
+---
+ docs/qsa-phase2d-report.md         | 203 +++++++++++
+ ggml/include/ggml.h                |  18 +
+ ggml/src/ggml-backend-meta.cpp     |   1 +
+ ggml/src/ggml-cpu/ggml-cpu.c       |   5 +
+ ggml/src/ggml-cpu/ops.cpp          |  84 +++++
+ ggml/src/ggml-cpu/ops.h            |   1 +
+ ggml/src/ggml-cuda/ggml-cuda.cu    |   8 +
+ ggml/src/ggml-cuda/qsa-indexer.cu  | 553 +++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qsa-indexer.cuh |   8 +
+ ggml/src/ggml.c                    |  45 ++-
+ src/llama-context.cpp              |  11 +
+ src/llama-cparams.h                |   1 +
+ src/models/qwen4exp.cpp            |  27 +-
+ tests/CMakeLists.txt               |   1 +
+ tests/test-qsa-indexer.cpp         | 192 ++++++++++
+ 15 files changed, 1150 insertions(+), 8 deletions(-)
+ create mode 100644 docs/qsa-phase2d-report.md
+ create mode 100644 ggml/src/ggml-cuda/qsa-indexer.cu
+ create mode 100644 ggml/src/ggml-cuda/qsa-indexer.cuh
+ create mode 100644 tests/test-qsa-indexer.cpp
+
+diff --git a/docs/qsa-phase2d-report.md b/docs/qsa-phase2d-report.md
+new file mode 100644
+index 0000000..1d2ef90
+--- /dev/null
++++ b/docs/qsa-phase2d-report.md
+@@ -0,0 +1,203 @@
++# QSA Phase 2d — fused indexer + exact top-k
++
++Status: implemented and validated on the gfx1151 box; changes are **uncommitted**.
++New op `GGML_OP_QSA_INDEXER_TOPK` replaces `lightning_indexer -> top_k` on the QSA sparse path,
++so the `[n_pool, n_tokens]` score matrix is no longer a graph tensor and the selection costs two
++global passes instead of five.
++
++## 1. What landed
++
++| file | change |
++|---|---|
++| `ggml/include/ggml.h` | `GGML_OP_QSA_INDEXER_TOPK` enum + `ggml_qsa_indexer_topk()` |
++| `ggml/src/ggml.c` | op name/symbol, constructor (n_top), `GGML_OP_COUNT` 106 -> 107 |
++| `ggml/src/ggml-cpu/ops.cpp/.h`, `ggml-cpu.c` | exact CPU reference (same fma chain, same total order), dispatch |
++| **new** `ggml/src/ggml-cuda/qsa-indexer.cu/.cuh` | score kernel + two-pass exact top-k |
++| `ggml/src/ggml-cuda/ggml-cuda.cu` | include, dispatch, `supports_op` (gfx1151, head size 128, 4 indexer heads, f16/f32 indexer cache) |
++| `ggml/src/ggml-backend-meta.cpp` | scalar split rule (like `QSA_UNION`) |
++| `src/llama-cparams.h`, `src/llama-context.cpp` | `qsa_fused_indexer`, `LLAMA_QWEN4_QSA_FUSED=0` disables |
++| `src/models/qwen4exp.cpp` | `build_qsa_sel` builds the fused op when the sparse path will run; `qsa_union` then gets `score = nullptr` |
++| `tests/test-qsa-indexer.cpp`, `tests/CMakeLists.txt` | parity test against `lightning_indexer + top_k` |
++
++### (a) score kernel, bit-exact retile
++
++`qsa_indexer_scores_kernel` computes the same lightning-indexer row, retiled from 8 queries x 64 keys
++(2 keys per thread, ~40 B of LDS per 16 FMA) to **64 queries x 64 keys** with 4 queries x 4 heads x
++4 keys per thread (64 accumulators). The old tile is LDS bound: it measured 1.6 TFMA/s here against a
++box FP32 ceiling of 5.0 TFMA/s (see §4). The new tile reads 4 query `float4` and 2 key `half2` per 64
++FMA and reaches 3.0 TFMA/s, ~95 % of the ~3.1 TFMA/s the FP32 pipe actually delivers at this occupancy
++(8 warps/CU, 1 block/CU).
++
++The math is unchanged, which is why the scores are bit-identical:
++
++* the fma chain is still one accumulator per (query, head, key), `d` ascending, x then y for each f16
++  pair;
++* the epilogue is the same `score += fmaxf(qk, 0)*w[h]` in head order, then `score + mask`;
++* every key is staged through f16 exactly like the old tile (`make_half2` on the widened value), which
++  matters because the Qwen4 indexer cache is **F32**, not f16: the code handles both, and both round
++  through f16 on the way into LDS.
++
++### (b) exact top-k in two passes
++
++`qsa_topk_kernel`, one block per (token, stream) row:
++
++1. **pass 1** over the score row: 8192-bin histogram of `bits >> 18` (scores are non-negative ReLU
++   sums, so the f32 bits are monotone). Masked entries (`-inf`, bit 31 set) are skipped, and the live
++   count is reduced per thread.
++2. resolve the bin `T` holding the K-th largest, `K = min(n_top, n_live)`.
++3. **pass 2**: entries in a bin above `T` are picks, entries in `T` are copied to an LDS candidate
++   array that aliases the histogram; the exact threshold `s*` is then resolved by four radix passes in
++   LDS, and ties at `s*` go to the smaller pool id.
++4. if bin `T` holds more than 4096 candidates the block falls back to three streaming radix passes
++   plus one serial emit; that path is exercised by the degenerate test case.
++
++Total order is the same as `top_k_radix_*` (score desc, then smaller pool id), so the selected set is
++exactly what the two-op path selects. `-1` pads a short selection (fewer live pools than `n_top`);
++`qsa_union` drops those and no longer needs the score tensor at all, which is why it is passed
++`nullptr`.
++
++## 2. Profile of the old path (confirms the 7.6 %)
++
++`rocprofv3 --kernel-trace`, `llama-bench -p 65536 -r 1 -b 8192 -ub 1536 -fa on`, v2.0 tree,
++one warmup pass included (so per-pass numbers are half of these):
++
++| kernel | ms (2 passes) | launches | avg us |
++|---|---:|---:|---:|
++| `lightning_indexer_kernel_tile` | 3865.2 | 960 | 4026 |
++| `top_k_radix_histogram` (x4) | 1194.0 | 3680 | 325 |
++| `top_k_radix_gather` | 325.7 | 920 | 354 |
++| `top_k_radix_select` (x4) | 269.4 | 3680 | 73 |
++| `top_k_radix_init` | 4.4 | 920 | 5 |
++| **indexer + select** | **5658.7** | | |
++| kernel total | 78942.9 | | |
++
++2829 ms per 64K pass out of 38.4 s of kernel time = **7.4 %**, matching the measured 7.6 %.
++The selection alone is 897 ms/pass: five full reads of a 22 GB/pass score matrix plus radix work.
++
++After this change the same trace gives:
++
++| kernel | ms (2 passes) | launches | avg us |
++|---|---:|---:|---:|
++| `qsa_indexer_scores_kernel<float>` | 1689.8 | 740 | 2283 |
++| `qsa_topk_kernel` | 398.2 | 740 | 538 |
++| old path for the 11 pre-16K ubatches | 404.8 | | |
++| **indexer + select** | **2492.8** | | |
++
++1246 ms per pass: **-55 %** on the indexer + selection, 4.1 % of the kernel time of a 64K pass.
++The score matrix still exists as an internal scratch, but the round trips dropped from ~6 to 3
++(write + histogram read + pick read), from ~132 GB to ~67 GB per 64K pass.
++
++## 3. Speed (counterbalanced ABBA, one GPU job, idle box)
++
++`llama-bench -b 8192 -ub 1536 -fa on -n 0 -r 1`, order A B B A, A = `LLAMA_QWEN4_QSA_FUSED=0`
++(the two-op path, identical to v2.0), B = fused. The box was cooled to < 55 C before every leg;
++GPU edge stayed at 48-75 C (bar: < 92 C). One model load per leg.
++
++| pp | A (tok/s) | B (tok/s) | median A | median B | delta |
++|---:|---:|---:|---:|---:|---:|
++| 8192 | 2108.56 / 2110.15 | 2108.88 / 2104.40 | 2109.4 | 2106.6 | -0.1 % (noise) |
++| 16384 | 1848.83 / 1841.24 | 1853.69 / 1824.85 | 1845.0 | 1839.3 | -0.3 % (noise) |
++| 32768 | 1732.71 / 1749.30 | 1761.57 / 1773.15 | 1741.0 | 1767.4 | **+1.5 %** |
++| 65536 | 1578.07 / 1576.61 | 1652.26 / 1657.81 | 1577.3 | 1655.0 | **+4.9 %** |
++
++The 64K legs are tight (A: 1578.1 / 1576.6, B: 1652.3 / 1657.8), so the +4.9 % is not box drift.
++At 16K only the last ubatch reaches `n_kv >= 16384`, so the fused path runs for 1 of 11 ubatches and
++the delta is noise; at 8K and below the sparse gate keeps the old path, so nothing changes there.
++The win tracks the share of ubatches above the sparse gate: ~1/2 at 32K, ~3/4 at 64K.
++
++## 4. Quality
++
++`test-qsa-indexer` runs `lightning_indexer + top_k` and the fused op in one graph on the same
++q/k/weights/mask and compares the live selected sets per token:
++
++```
++n_pool= 4096 n_tokens= 64 n_top=512                0/64  rows differ   PARITY OK
++n_pool= 4096 n_tokens= 64 n_top=512  --ties        0/64  rows differ   PARITY OK
++n_pool= 8192 n_tokens= 64 n_top=512  --degenerate  0/64  rows differ   PARITY OK  (LDS overflow fallback)
++n_pool=16384 n_tokens=512 n_top=512                0/512 rows differ   PARITY OK
++n_pool=16384 n_tokens=512 n_top=512  --ties        0/512 rows differ   PARITY OK
++```
++
++`--ties` quantises q/k so many scores are exactly equal (exercises the tie rule), `--degenerate` makes
++every live score identical with `n_pool > 4096` so the candidate bin overflows and the fallback runs.
++The test covers rows with `n_live < n_top` (all live picks, `-1` padding) as well as `n_live >> n_top`.
++
++PPL, `-fa on -b 4096 -ub 1536`, fused off vs on, same binary:
++
++| run | fused off | fused on | delta |
++|---|---:|---:|---:|
++| WikiText-2 en, `-c 32768 --chunks 2` | 6.8907 ± 0.09757 | 6.8907 ± 0.09757 | **0** (bit-identical) |
++| zh article set, `-c 32768 --chunks 2` | 12.8648 ± 0.22052 | 12.8648 ± 0.22052 | **0** (bit-identical) |
++| WikiText-2 en, `-c 65536 --chunks 2` | 6.0769 ± 0.05886 | 6.0769 ± 0.05886 | **0** (bit-identical) |
++
++Identical to four decimals in both corpora: on real prompt data the selected pools are the same as the
++two-op path, so the logits are unchanged. This is the real-prompt selection-parity evidence.
++
++32-case quality gate (`quality/run_quality.py`, `llama-server -c 131072 -fa on`, f16 KV, ub 512):
++
++```
++fused on, run 1 : 30/32   tools 11/12  json 7/8  code 8/8  needle 4/4
++                  FAIL tools/file_limit (argument values differ from request)
++                  FAIL json/string_array (JSON values differ from request)
++fused on, run 2 : 31/32   tools 12/12  json 7/8  code 8/8  needle 4/4
++                  FAIL json/string_array only
++fused off       : 31/32   tools 12/12  json 7/8  code 8/8  needle 4/4
++                  FAIL json/string_array (the known knife-edge case that fails at HEAD)
++```
++
++`tools/file_limit` is the case that already flips with the ubatch size, and it is **non-deterministic
++on this box independently of this change**. Repeating the tools section alone (12 cases, same server
++config) gives:
++
++| run | fused | tools |
++|---|---:|---:|
++| 1 | on | 11/12 (file_limit) |
++| 2 | on | 11/12 (file_limit) |
++| 3 | on | 12/12 |
++| 4 | off | 12/12 |
++| 5 | off | 10/12 (file_limit, translate_zh) |
++
++So the 30/32 vs 31/32 difference is gate flakiness, not a selection difference: the tools cases run at
++a short context where the sparse gate never opens, so the fused op is not even built for them. The
++needle section, which does run the fused path at 32K-128K, was 4/4 in every run. The fused path
++reaches the canonical 31/32.
++
++`test-qsa-fa` and `test-backend-ops` were not touched by this change (no numerics on the attention
++path changed).
++
++## 5. Why not a running top-k in LDS
++
++The obvious design, one block per query tile that streams the pools and keeps a per-query top-512 in
++LDS, does not fit this part. The measured limits are 20 CUs, **2 MB of L2** and 64 KB of LDS/block.
++
++* Key reuse sets the query tile. At 64K a key tile is 16K keys x 256 B = 4 MB, which does not fit in
++  L2, so every key re-read is DRAM. With 4 queries per block the indexer reads 357 GB of keys per 64K
++  pass (~2.5 s at this box's ~143 GB/s effective); with 64 queries per block it reads 22 GB
++  (~0.15 s). The scoring tile therefore has to stay wide (~64 queries).
++* A per-query top-512 running set needs 512 x (4 B score + 4 B id) = 4 KB per query. 64 queries is
++  256 KB of LDS for the candidates alone, before keys, queries and the compaction scratch. Only 64 KB
++  exists.
++* Shrinking the tile to fit (4-8 queries) multiplies the key traffic by 8-16x, which costs more than
++  the selection it removes. Chunked candidates do not help either: a per-chunk top-512 only prunes
++  when the chunk is much larger than 512, and the chunk score tile is `n_queries x chunk x 4 B`
++  (`16 x 1024` already fills LDS).
++
++So the two-step design is kept, but with a bit-exact fast score kernel and a two-pass exact selection.
++The remaining DRAM round trip is the cheapest part of what the old path did.
++
++## 6. Remaining headroom
++
++* The score kernel is at ~95 % of the FP32 rate this box sustains at 1 block/CU (measured: pure-FMA
++  microbenchmark gives 6.18 TFLOP/s with 1 block/CU and 9.99 TFLOP/s at full occupancy; 20 CUs). The
++  indexer is now ~0.85 s per 64K pass. Tensor cores are the only way past that: fp16/bf16
++  WMMA/MFMA would make the scores differ by ~1e-6 relative, so selection parity becomes statistical
++  instead of exact and needs an overlap + KLD/needle gate. Estimated another -0.5 s per 64K pass
++  (~1.3 %).
++* The score scratch round trip is ~0.2-0.3 s per 64K pass. It can be removed only by fusing the first
++  histogram pass into the score kernel; with 8192 bins that histogram costs as much DRAM as the read
++  it saves, so it is a wash. A 2048-bin fused histogram would save ~0.06 s (~0.15 %).
++* The fused path is gated on the sparse FA gate (`n_kv >= 16384`). If that gate moves to 12288 the
++  fused indexer follows automatically.
++* `test-backend-ops` has no case for the new op; the dedicated `test-qsa-indexer` covers exactness
++  against the two-op path, which is the stronger check (CPU vs GPU would additionally depend on the
++  host fma contraction matching the device one).
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index a3f8787..7fa30d0 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -417,6 +417,7 @@ extern "C" {
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
+         GGML_OP_QSA_UNION,
++        GGML_OP_QSA_INDEXER_TOPK,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2631,6 +2632,23 @@ extern "C" {
+             struct ggml_tensor  * weights,
+             struct ggml_tensor  * mask);
+ 
++    // QSA indexer + exact top-k in one op: the lightning-indexer scores are never
++    // materialised as a graph tensor, the op keeps only the picks.
++    //
++    // q:       [n_embd_idx, n_head_idx, n_batch, n_stream] f32
++    // k:       [n_embd_idx, 1,          n_pool,  n_stream] f16
++    // weights: [n_head_idx, n_batch,    1,       n_stream] f32, prescaled
++    // mask:    [n_pool,     n_batch,    1,       ne3     ] f16, -inf = invisible
++    // res:     [n_top,      n_batch,    1,       n_stream] i32, pool ids, -1 padded, unordered
++    //
++    GGML_API struct ggml_tensor * ggml_qsa_indexer_topk(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * weights,
++            struct ggml_tensor  * mask,
++            int64_t               n_top);
++
+     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
+     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
+     // using a richer representation through streams.
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 20fa79d..bd2c045 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1193,6 +1193,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_POST:
+             case GGML_OP_TOP_K_MASK:
+             case GGML_OP_QSA_UNION:
++            case GGML_OP_QSA_INDEXER_TOPK:
+             case GGML_OP_FLASH_ATTN_EXT_QSA: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 2e6beaa..c50322e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2290,6 +2290,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_top_k(params, tensor);
+             } break;
++        case GGML_OP_QSA_INDEXER_TOPK:
++            {
++                ggml_compute_forward_qsa_indexer_topk(params, tensor);
++            } break;
+         case GGML_OP_LEAKY_RELU:
+             {
+                 ggml_compute_forward_leaky_relu(params, tensor);
+@@ -2723,6 +2727,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_SSM_CONV:
+         case GGML_OP_SSM_SCAN:
+         case GGML_OP_LIGHTNING_INDEXER:
++        case GGML_OP_QSA_INDEXER_TOPK:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 9cf388d..4a16fe0 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12114,6 +12114,90 @@ void ggml_compute_forward_flash_attn_ext_qsa(
+     ggml_compute_forward_flash_attn_ext_qsa_f32(params, dst);
+ }
+ 
++// ggml_compute_forward_qsa_indexer_topk
++// reference for the fused indexer: same per-element expression and the same
++// total order as the CUDA op (score desc, then smaller pool id)
++
++void ggml_compute_forward_qsa_indexer_topk(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2]; // weights
++    const ggml_tensor * m = dst->src[3]; // mask
++
++    GGML_ASSERT(dst->type  == GGML_TYPE_I32);
++    GGML_ASSERT(   q->type == GGML_TYPE_F32);
++    GGML_ASSERT(   w->type == GGML_TYPE_F32);
++    GGML_ASSERT(   m->type == GGML_TYPE_F16);
++
++    const int64_t n_embd   = q->ne[0];
++    const int64_t n_head   = q->ne[1];
++    const int64_t n_tokens = q->ne[2];
++    const int64_t n_stream = q->ne[3];
++    const int64_t n_kv     = k->ne[2];
++    const int64_t n_top    = dst->ne[0];
++    const int64_t nem3     = m->ne[3];
++
++    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
++    GGML_ASSERT(k_to_float && "qsa indexer: unsupported K-type");
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    std::vector<float>   k_row_f32(n_embd);
++    std::vector<float>   score(n_kv);
++    std::vector<int32_t> picks;
++
++    for (int64_t ir = ith; ir < n_tokens*n_stream; ir += nth) {
++        const int64_t t  = ir % n_tokens;
++        const int64_t s  = ir / n_tokens;
++        const int64_t sm = s % nem3;
++
++        const float       * w_row = (const float       *) ((const char *) w->data + t*w->nb[1] +        s*w->nb[3]);
++        const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + t*m->nb[1] +       sm*m->nb[3]);
++        int32_t           * d_row = (int32_t           *) ((char *)       dst->data + t*dst->nb[1] +    s*dst->nb[3]);
++
++        picks.clear();
++        for (int64_t b = 0; b < n_kv; ++b) {
++            const char * k_row = (const char *) k->data + b*k->nb[2] + s*k->nb[3];
++            k_to_float(k_row, k_row_f32.data(), n_embd);
++            // the CUDA tile stages every key through f16, keep the same rounding
++            for (int64_t d = 0; d < n_embd; ++d) {
++                k_row_f32[d] = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(k_row_f32[d]));
++            }
++
++            float sc = 0.0f;
++            for (int64_t h = 0; h < n_head; ++h) {
++                const float * q_row = (const float *) ((const char *) q->data + h*q->nb[1] + t*q->nb[2] + s*q->nb[3]);
++                float qk = 0.0f;
++                for (int64_t d = 0; d < n_embd; ++d) {
++                    qk = fmaf(q_row[d], k_row_f32[d], qk);
++                }
++                sc += fmaxf(qk, 0.0f)*w_row[h];
++            }
++            const float v = sc + GGML_CPU_FP16_TO_FP32(m_row[b]);
++            if (v >= 0.0f) {
++                score[b] = v;
++                picks.push_back((int32_t) b);
++            }
++        }
++
++        std::stable_sort(picks.begin(), picks.end(), [&](int32_t a, int32_t b) {
++            return score[a] > score[b] || (score[a] == score[b] && a < b);
++        });
++
++        const int64_t nsel = std::min<int64_t>(n_top, (int64_t) picks.size());
++        for (int64_t i = 0; i < nsel; ++i) {
++            d_row[i] = picks[i];
++        }
++        for (int64_t i = nsel; i < n_top; ++i) {
++            d_row[i] = -1;
++        }
++    }
++}
++
+ // ggml_compute_forward_qsa_union
+ 
+ void ggml_compute_forward_qsa_union(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 89437d3..763d75a 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -105,6 +105,7 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+ void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_qsa_indexer_topk(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3c700ae..d0c2b0e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -83,6 +83,7 @@
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml-cuda/qsa-union.cuh"
++#include "ggml-cuda/qsa-indexer.cuh"
+ #include "ggml-cuda/fattn-qsa.cuh"
+ #include "ggml.h"
+ 
+@@ -3939,6 +3940,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_QSA_UNION:
+             ggml_cuda_op_qsa_union(ctx, dst);
+             break;
++        case GGML_OP_QSA_INDEXER_TOPK:
++            ggml_cuda_qsa_indexer_topk(ctx, dst);
++            break;
+         case GGML_OP_CUSTOM:
+             if (!ggml_cuda_op_internal(ctx, dst)) {
+                 return false;
+@@ -5692,6 +5696,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
+                 op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 &&
+                 (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
++        case GGML_OP_QSA_INDEXER_TOPK:
++            // Phase 2c keeps the fast path on the target part only; other devices use the CPU reference.
++            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
++                ggml_cuda_qsa_indexer_topk_supported(dev_ctx->device, op);
+         case GGML_OP_FLASH_ATTN_EXT_QSA:
+             return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+                 op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+diff --git a/ggml/src/ggml-cuda/qsa-indexer.cu b/ggml/src/ggml-cuda/qsa-indexer.cu
+new file mode 100644
+index 0000000..71ba6a1
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-indexer.cu
+@@ -0,0 +1,553 @@
++#include "qsa-indexer.cuh"
++
++// Fused QSA indexer + exact top-k.
++//
++// Two kernels, no score matrix in the ggml graph:
++//   1. qsa_indexer_scores_kernel: the lightning-indexer score row, bit-exact with
++//      lightning_indexer_kernel_tile for (n_embd_idx 128, n_head_idx 4, K = f16).
++//      Retiled to 64 queries x 64 keys per block so a thread owns 4 queries x 4
++//      heads x 4 keys (64 accumulators). The old tile is LDS bound (2 keys per
++//      thread, 40 B of LDS per 16 FMA, ~1.6 TFMA/s on gfx1151); this one reads 4
++//      query float4 and 2 key half2 per 64 FMA. The fma chain (d ascending, x then
++//      y), the ReLU/weight order and the mask add are unchanged, so the score
++//      bits are identical.
++//   2. qsa_topk_kernel: exact top-k over one score row in two global passes
++//      (8192-bin histogram of the top 13 bits, then definite picks plus LDS
++//      candidates refined by radix in shared memory). Same total order as
++//      top_k_radix_* (score desc, then smaller pool id). Invisible pools
++//      (mask -inf) are excluded; qsa_union only needs the live picks.
++
++#define QSA_IX_THREADS 256
++#define QSA_IX_Q       64   // queries per block
++#define QSA_IX_K       64   // keys per block
++#define QSA_IX_KG      16   // key groups (threads per query group)
++#define QSA_IX_NK      4    // keys per thread
++#define QSA_IX_NQ      4    // queries per thread
++#define QSA_IX_QSD     16   // query dims staged per pass
++
++// ---------------------------------------------------------------------------
++// 1. score kernel
++
++// the reference tile stages every key through f16 (make_half2 on the widened value), so an f32
++// indexer cache is rounded the same way here
++template <typename K_T>
++static __device__ __forceinline__ half qsa_ix_to_half(K_T v) {
++    return (half) v;
++}
++template <>
++__device__ __forceinline__ half qsa_ix_to_half<float>(float v) {
++    return __float2half(v);
++}
++
++template <typename K_T>
++__global__ void __launch_bounds__(QSA_IX_THREADS) qsa_indexer_scores_kernel(
++        const float * __restrict__ Q,
++        const K_T   * __restrict__ K,
++        const float * __restrict__ W,
++        const half  * __restrict__ M,
++        float       * __restrict__ dst,
++        const int n_batch, const int n_kv, const int nem3,
++        const size_t nbq1, const size_t nbq2, const size_t nbq3,
++        const size_t nbk2, const size_t nbk3,
++        const size_t nbw1, const size_t nbw3,
++        const size_t nbm1, const size_t nbm3,
++        const size_t nb1,  const size_t nb3) {
++    __shared__ __align__(16) half  ks[128][QSA_IX_K + 4];
++    __shared__ __align__(16) float qs[QSA_IX_QSD][QSA_IX_Q*4];
++    __shared__ __align__(16) float ws[QSA_IX_Q][4];
++
++    const int tid    = threadIdx.x;
++    const int key0   = blockIdx.x*QSA_IX_K;
++    const int q0     = blockIdx.y*QSA_IX_Q;
++    const int stream = blockIdx.z;
++
++    const int nk = (int) min((int64_t) QSA_IX_K, (int64_t) n_kv - key0);
++
++    // keys: QSA_IX_K rows x 128 f16, staged whole so the inner loop is load free
++    #pragma unroll
++    for (int i = 0; i < QSA_IX_K*16/QSA_IX_THREADS; ++i) {
++        const int c    = tid + QSA_IX_THREADS*i;
++        const int key  = c >> 4;
++        const int part = c & 15;
++        if (key < nk) {
++            const char * k_row = (const char *) K + (size_t)(key0 + key)*nbk2 + stream*nbk3 + part*8*sizeof(K_T);
++            if constexpr (sizeof(K_T) == 2) {
++                const uint4 v = *(const uint4 *) k_row;
++                const unsigned short * h = (const unsigned short *) &v;
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    ks[part*8 + j][key] = __ushort_as_half(h[j]);
++                }
++            } else {
++                const float4 a = *(const float4 *) (k_row + 0*sizeof(float4));
++                const float4 b = *(const float4 *) (k_row + 1*sizeof(float4));
++                ks[part*8 + 0][key] = __float2half(a.x);
++                ks[part*8 + 1][key] = __float2half(a.y);
++                ks[part*8 + 2][key] = __float2half(a.z);
++                ks[part*8 + 3][key] = __float2half(a.w);
++                ks[part*8 + 4][key] = __float2half(b.x);
++                ks[part*8 + 5][key] = __float2half(b.y);
++                ks[part*8 + 6][key] = __float2half(b.z);
++                ks[part*8 + 7][key] = __float2half(b.w);
++            }
++        } else {
++            #pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                ks[part*8 + j][key] = __ushort_as_half(0);
++            }
++        }
++    }
++
++    // per token weights, already prescaled on the host
++    for (int i = tid; i < QSA_IX_Q*4; i += QSA_IX_THREADS) {
++        const int r = i >> 2;
++        const int h = i & 3;
++        ws[r][h] = (q0 + r) < n_batch ?
++            ((const float *) ((const char *) W + (size_t)(q0 + r)*nbw1 + stream*nbw3))[h] : 0.0f;
++    }
++    __syncthreads();
++
++    const int qg = tid / QSA_IX_KG;   // 0..15 -> queries qg*4 + 0..3
++    const int kg = tid % QSA_IX_KG;   // 0..15 -> keys  kg*4 + 0..3
++
++    float acc[QSA_IX_NQ][4][QSA_IX_NK];
++    #pragma unroll
++    for (int a = 0; a < QSA_IX_NQ; ++a)
++        #pragma unroll
++        for (int h = 0; h < 4; ++h)
++            #pragma unroll
++            for (int c = 0; c < QSA_IX_NK; ++c) {
++                acc[a][h][c] = 0.0f;
++            }
++
++    #pragma unroll 1
++    for (int s = 0; s < 128/QSA_IX_QSD; ++s) {
++        if (s > 0) {
++            __syncthreads();
++        }
++        {
++            const int t  = q0 + (tid >> 2);
++            const int hh = tid & 3;
++            #pragma unroll
++            for (int i = 0; i < QSA_IX_QSD/4; ++i) {
++                float4 v = make_float4(0, 0, 0, 0);
++                if (t < n_batch) {
++                    v = *(const float4 *) ((const char *) Q + (size_t) hh*nbq1 + (size_t) t*nbq2 + stream*nbq3 +
++                                           (size_t)(s*QSA_IX_QSD + i*4)*sizeof(float));
++                }
++                qs[i*4 + 0][tid] = v.x;
++                qs[i*4 + 1][tid] = v.y;
++                qs[i*4 + 2][tid] = v.z;
++                qs[i*4 + 3][tid] = v.w;
++            }
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int dd = 0; dd < QSA_IX_QSD; ++dd) {
++            const int d = s*QSA_IX_QSD + dd;
++            float qv[QSA_IX_NQ*4];
++            #pragma unroll
++            for (int a = 0; a < QSA_IX_NQ; ++a) {
++                const float4 t4 = *(const float4 *) &qs[dd][qg*QSA_IX_NQ*4 + 4*a];
++                qv[a*4 + 0] = t4.x;
++                qv[a*4 + 1] = t4.y;
++                qv[a*4 + 2] = t4.z;
++                qv[a*4 + 3] = t4.w;
++            }
++            float kk[QSA_IX_NK];
++            #pragma unroll
++            for (int c = 0; c < QSA_IX_NK/2; ++c) {
++                const float2 t2 = __half22float2(*(const half2 *) &ks[d][kg*QSA_IX_NK + 2*c]);
++                kk[2*c + 0] = t2.x;
++                kk[2*c + 1] = t2.y;
++            }
++            #pragma unroll
++            for (int a = 0; a < QSA_IX_NQ; ++a)
++                #pragma unroll
++                for (int h = 0; h < 4; ++h)
++                    #pragma unroll
++                    for (int c = 0; c < QSA_IX_NK; ++c) {
++                        acc[a][h][c] = fmaf(qv[a*4 + h], kk[c], acc[a][h][c]);
++                    }
++        }
++    }
++
++    #pragma unroll
++    for (int a = 0; a < QSA_IX_NQ; ++a) {
++        const int t = q0 + qg*QSA_IX_NQ + a;
++        if (t >= n_batch) {
++            continue;
++        }
++        const half * m_row = (const half *) ((const char *) M + (size_t) t*nbm1 + (size_t)(stream % nem3)*nbm3);
++        float      * d_row = (float      *) ((const char *) dst + (size_t) t*nb1 + (size_t) stream*nb3);
++        #pragma unroll
++        for (int c = 0; c < QSA_IX_NK; ++c) {
++            const int b = key0 + kg*QSA_IX_NK + c;
++            if (b >= n_kv) {
++                continue;
++            }
++            float score = 0.0f;
++            #pragma unroll
++            for (int h = 0; h < 4; ++h) {
++                score += fmaxf(acc[a][h][c], 0.0f)*ws[qg*QSA_IX_NQ + a][h];
++            }
++            d_row[b] = score + __half2float(m_row[b]);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// 2. exact top-k over one score row
++
++#define QSA_TOPK_THREADS 256
++#define QSA_TOPK_BINS    8192   // top 13 bits of a non-negative f32
++#define QSA_TOPK_CAP     4096   // candidates kept in LDS (aliases the histogram)
++
++// bin of a combined score: live scores are ReLU sums (>= 0, bit 31 clear) so the
++// bits are monotone; the clamp keeps garbage inside the table
++static __device__ __forceinline__ unsigned qsa_topk_bin(unsigned bits) {
++    return min(bits >> 18, (unsigned) (QSA_TOPK_BINS - 1));
++}
++
++// Block wide: with hist[0 .. 256*PER) counting ascending bins, find bin T that
++// holds the K-th largest item: cum(bins > T) < K <= cum(bins >= T).
++// sh[0] = cum(bins > T), sh[1] = T. All 256 threads must call; ends with a barrier.
++template <int PER>
++static __device__ __forceinline__ void qsa_topk_find(const unsigned * hist, int K, int * sh, unsigned * wsum) {
++    const int tid  = threadIdx.x;
++    const int lane = tid & 31;
++    const int w    = tid >> 5;
++    const int hi   = QSA_TOPK_THREADS*PER - 1 - tid*PER;   // descending bins
++
++    unsigned part = 0;
++    #pragma unroll
++    for (int i = 0; i < PER; ++i) {
++        part += hist[hi - i];
++    }
++    unsigned x = part;   // inclusive scan in tid order = descending bin order
++    #pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const unsigned y = __shfl_up(x, (unsigned) o);
++        if (lane >= o) {
++            x += y;
++        }
++    }
++    if (lane == 31) {
++        wsum[w] = x;
++    }
++    __syncthreads();
++
++    unsigned off = 0;
++    for (int i = 0; i < w; ++i) {
++        off += wsum[i];
++    }
++    const unsigned incl = x + off;
++    const unsigned excl = incl - part;
++    if (excl < (unsigned) K && (unsigned) K <= incl) {   // exactly one thread
++        unsigned c = excl;
++        for (int i = 0; i < PER; ++i) {
++            const unsigned n = hist[hi - i];
++            if (c + n >= (unsigned) K) {
++                sh[0] = (int) c;
++                sh[1] = hi - i;
++                break;
++            }
++            c += n;
++        }
++    }
++    __syncthreads();
++}
++
++// K-th largest 32-bit key among LDS items i < cnt selected by get(i, key).
++// Returns the key; gt = number of selected items with a strictly greater key.
++template <class Get>
++static __device__ __forceinline__ unsigned qsa_topk_kth(
++        int cnt, int K, Get get, unsigned * h256, int * sh, unsigned * wsum, int & gt) {
++    unsigned prefix = 0;
++    gt = 0;
++    #pragma unroll 1
++    for (int p = 0; p < 4; ++p) {
++        const int shift = 24 - 8*p;
++        h256[threadIdx.x] = 0;
++        __syncthreads();
++        for (int i = threadIdx.x; i < cnt; i += QSA_TOPK_THREADS) {
++            unsigned key;
++            if (get(i, key) && (p == 0 || (key >> (shift + 8)) == prefix)) {
++                atomicAdd(&h256[(key >> shift) & 0xffu], 1u);
++            }
++        }
++        __syncthreads();
++        qsa_topk_find<1>(h256, K, sh, wsum);
++        K -= sh[0];
++        gt += sh[0];
++        prefix = (prefix << 8) | (unsigned) sh[1];
++        __syncthreads();
++    }
++    return prefix;
++}
++
++// one block per (token, stream) score row: scores[0 .. n_kv) -> n_top ints, -1 padded
++__global__ void __launch_bounds__(QSA_TOPK_THREADS) qsa_topk_kernel(
++        const float * __restrict__ scores,   // [n_kv, n_batch, n_stream]
++        const int     n_batch,
++        const int     n_kv,
++        const int     n_top,
++        int * __restrict__ out) {            // [n_top, n_batch, 1, n_stream]
++    __shared__ unsigned big[QSA_TOPK_BINS];  // pass 1 histogram, then candidate keys/ids
++    __shared__ int      sel[1024];
++    __shared__ unsigned h256[256];
++    __shared__ unsigned wsum[8];
++    __shared__ int      red[8];
++    __shared__ int      sh[2];
++    __shared__ int      s_nsel, s_cand, s_nlive;
++
++    const int tid = threadIdx.x;
++    const int t   = blockIdx.x;
++    const int s   = blockIdx.z;
++    const float * row  = scores + ((size_t) s*n_batch + t)*n_kv;
++    int         * orow = out    + ((size_t) s*n_batch + t)*n_top;
++
++    for (int i = tid; i < QSA_TOPK_BINS; i += QSA_TOPK_THREADS) {
++        big[i] = 0;
++    }
++    if (tid == 0) {
++        s_nsel = s_cand = s_nlive = 0;
++    }
++    __syncthreads();
++
++    // pass 1: top-13-bit histogram over live scores only
++    int nl = 0;
++    for (int b0 = tid; b0 < n_kv; b0 += QSA_TOPK_THREADS*8) {
++        unsigned bits[8];
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const int b = b0 + QSA_TOPK_THREADS*k;
++            bits[k] = b < n_kv ? __float_as_uint(row[b]) : 0x80000000u;
++        }
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            if (!(bits[k] >> 31)) {
++                atomicAdd(&big[qsa_topk_bin(bits[k])], 1u);
++                nl++;
++            }
++        }
++    }
++    if (nl) {
++        atomicAdd((unsigned *) &s_nlive, (unsigned) nl);
++    }
++    __syncthreads();
++
++    const int nlive = s_nlive;
++    if (nlive == 0) {
++        for (int i = tid; i < n_top; i += QSA_TOPK_THREADS) {
++            orow[i] = -1;
++        }
++        return;
++    }
++    const int K = nlive < n_top ? nlive : n_top;
++
++    qsa_topk_find<QSA_TOPK_BINS/QSA_TOPK_THREADS>(big, K, sh, wsum);
++    const int      cnt_gt = sh[0];
++    const unsigned T      = (unsigned) sh[1];
++    const int      ncand  = (int) big[T];
++    __syncthreads();   // everybody has big[T] before candidates alias the table
++
++    if (ncand > QSA_TOPK_CAP) {
++        // pathological cluster: resolve the remaining 18 bits by streaming radix,
++        // then emit serially (bounded by n_kv, only on this rare path)
++        unsigned prefix = T;
++        int kk  = K - cnt_gt;
++        int cgt = cnt_gt;
++        const int shifts[3] = {10, 2, 0};
++        const int widths[3] = { 8, 8, 2};
++        #pragma unroll 1
++        for (int p = 0; p < 3; ++p) {
++            const int shift = shifts[p];
++            const int wdt   = widths[p];
++            const unsigned msk = (1u << wdt) - 1u;
++            h256[tid] = 0;
++            __syncthreads();
++            for (int b = tid; b < n_kv; b += QSA_TOPK_THREADS) {
++                const unsigned bits = __float_as_uint(row[b]);
++                if ((bits >> 31) == 0 && (p == 0 ? qsa_topk_bin(bits) : (bits >> (shift + wdt))) == prefix) {
++                    atomicAdd(&h256[(bits >> shift) & msk], 1u);
++                }
++            }
++            __syncthreads();
++            qsa_topk_find<1>(h256, kk, sh, wsum);
++            kk  -= sh[0];
++            cgt += sh[0];
++            prefix = (prefix << wdt) | (unsigned) sh[1];
++            __syncthreads();
++        }
++        if (tid == 0) {
++            const unsigned sstar = prefix;
++            int nsel = 0;
++            for (int b = 0; b < n_kv && nsel < K; ++b) {
++                const unsigned bits = __float_as_uint(row[b]);
++                if ((bits >> 31) == 0 && bits > sstar) {
++                    sel[nsel++] = b;
++                }
++            }
++            for (int b = 0; b < n_kv && nsel < K; ++b) {
++                const unsigned bits = __float_as_uint(row[b]);
++                if ((bits >> 31) == 0 && bits == sstar) {
++                    sel[nsel++] = b;
++                }
++            }
++            for (int i = 0; i < n_top; ++i) {
++                orow[i] = i < nsel ? sel[i] : -1;
++            }
++        }
++        GGML_UNUSED(cgt);
++        return;
++    }
++
++    // pass 2: definite picks (bin > T) and candidates (bin == T)
++    unsigned * cbits = big;
++    int      * cid   = (int *) (big + QSA_TOPK_CAP);
++    for (int b0 = tid; b0 < n_kv; b0 += QSA_TOPK_THREADS*8) {
++        unsigned bits[8];
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const int b = b0 + QSA_TOPK_THREADS*k;
++            bits[k] = b < n_kv ? __float_as_uint(row[b]) : 0x80000000u;
++        }
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            const int b = b0 + QSA_TOPK_THREADS*k;
++            if (bits[k] >> 31) {
++                continue;
++            }
++            const unsigned bin = qsa_topk_bin(bits[k]);
++            if (bin > T) {
++                sel[atomicAdd(&s_nsel, 1)] = b;
++            } else if (bin == T) {
++                const int i = atomicAdd(&s_cand, 1);
++                cbits[i] = bits[k];
++                cid[i]   = b;
++            }
++        }
++    }
++    __syncthreads();
++
++    // exact threshold among the candidates, ties to the smaller pool id
++    int gt2;
++    const unsigned sstar = qsa_topk_kth(
++            ncand, K - cnt_gt, [&](int i, unsigned & key) { key = cbits[i]; return true; },
++            h256, sh, wsum, gt2);
++    const int need = K - cnt_gt - gt2;   // >= 1 slot for the ties at sstar
++
++    int neq = 0;
++    for (int i = tid; i < ncand; i += QSA_TOPK_THREADS) {
++        neq += cbits[i] == sstar ? 1 : 0;
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        neq += __shfl_down(neq, o);
++    }
++    if ((tid & 31) == 0) {
++        red[tid >> 5] = neq;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        int e = 0;
++        for (int i = 0; i < QSA_TOPK_THREADS/32; ++i) {
++            e += red[i];
++        }
++        sh[0] = e;
++    }
++    __syncthreads();
++    const int neq_total = sh[0];
++
++    unsigned idk = 0u;   // eq ids with ~id >= idk are taken (all of them when neq == need)
++    if (neq_total > need) {
++        int g;
++        idk = qsa_topk_kth(
++                ncand, need,
++                [&](int i, unsigned & key) { key = ~(unsigned) cid[i]; return cbits[i] == sstar; },
++                h256, sh, wsum, g);
++    }
++    for (int i = tid; i < ncand; i += QSA_TOPK_THREADS) {
++        if (cbits[i] > sstar || (cbits[i] == sstar && ~(unsigned) cid[i] >= idk)) {
++            sel[atomicAdd(&s_nsel, 1)] = cid[i];
++        }
++    }
++    __syncthreads();
++
++    const int nsel = s_nsel;
++    for (int i = tid; i < n_top; i += QSA_TOPK_THREADS) {
++        orow[i] = i < nsel ? sel[i] : -1;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// host
++
++bool ggml_cuda_qsa_indexer_topk_supported(int device, const ggml_tensor * op) {
++    if (op->src[1]->type != GGML_TYPE_F16 && op->src[1]->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (op->src[0]->ne[0] != 128 || op->src[0]->ne[1] != 4) {
++        return false;
++    }
++    if (op->ne[0] > 1024) {
++        return false;
++    }
++    GGML_UNUSED(device);
++    return true;
++}
++
++void ggml_cuda_qsa_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * w = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++
++    GGML_ASSERT(dst->type == GGML_TYPE_I32);
++    GGML_ASSERT(  q->type == GGML_TYPE_F32);
++    GGML_ASSERT(  k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
++    GGML_ASSERT(  w->type == GGML_TYPE_F32);
++    GGML_ASSERT(  m->type == GGML_TYPE_F16);
++    GGML_ASSERT(q->ne[0] == 128 && q->ne[1] == 4);
++    GGML_ASSERT(k->ne[1] == 1);
++    GGML_ASSERT(dst->ne[0] <= 1024);
++
++    const int n_batch  = (int) q->ne[2];
++    const int n_stream = (int) q->ne[3];
++    const int n_kv     = (int) k->ne[2];
++    const int n_top    = (int) dst->ne[0];
++    const int nem3     = (int) m->ne[3];
++    cudaStream_t stream = ctx.stream();
++
++    // score scratch, reused from the caching pool (same pattern as top_k_radix)
++    ggml_cuda_pool_alloc<float> scratch_alloc(ctx.pool(), (size_t) n_kv*n_batch*n_stream);
++
++    const dim3 grid1((n_kv + QSA_IX_K - 1)/QSA_IX_K, (n_batch + QSA_IX_Q - 1)/QSA_IX_Q, n_stream);
++    const ggml_cuda_kernel_launch_params launch1(grid1, dim3(QSA_IX_THREADS, 1, 1), 0, stream);
++    if (k->type == GGML_TYPE_F32) {
++        ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<float>, launch1,
++                (const float *) q->data, (const float *) k->data, (const float *) w->data, (const half *) m->data,
++                scratch_alloc.get(), n_batch, n_kv, nem3,
++                q->nb[1], q->nb[2], q->nb[3],
++                k->nb[2], k->nb[3],
++                w->nb[1], w->nb[3],
++                m->nb[1], m->nb[3],
++                (size_t) n_kv*sizeof(float), (size_t) n_kv*sizeof(float)*n_batch);
++    } else {
++        ggml_cuda_kernel_launch(qsa_indexer_scores_kernel<half>, launch1,
++                (const float *) q->data, (const half *) k->data, (const float *) w->data, (const half *) m->data,
++                scratch_alloc.get(), n_batch, n_kv, nem3,
++                q->nb[1], q->nb[2], q->nb[3],
++                k->nb[2], k->nb[3],
++                w->nb[1], w->nb[3],
++                m->nb[1], m->nb[3],
++                (size_t) n_kv*sizeof(float), (size_t) n_kv*sizeof(float)*n_batch);
++    }
++
++    const dim3 grid2((unsigned) n_batch, 1, (unsigned) n_stream);
++    ggml_cuda_kernel_launch(qsa_topk_kernel,
++            ggml_cuda_kernel_launch_params(grid2, dim3(QSA_TOPK_THREADS, 1, 1), 0, stream),
++            scratch_alloc.get(), n_batch, n_kv, n_top, (int *) dst->data);
++}
+diff --git a/ggml/src/ggml-cuda/qsa-indexer.cuh b/ggml/src/ggml-cuda/qsa-indexer.cuh
+new file mode 100644
+index 0000000..ead1d9d
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qsa-indexer.cuh
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "common.cuh"
++
++// fused QSA indexer: lightning-indexer scores -> exact top-k, no full score matrix in the graph
++void ggml_cuda_qsa_indexer_topk(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++bool ggml_cuda_qsa_indexer_topk_supported(int device, const ggml_tensor * op);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 0a93fc2..0cf4ea1 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1101,6 +1101,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_POST",
+     "TOP_K_MASK",
+     "QSA_UNION",
++    "QSA_INDEXER_TOPK",
+ 
+     "UNARY",
+ 
+@@ -1125,7 +1126,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "QWEN4_GDN_CONV",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1224,6 +1225,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "top_k_mask(mask, top_k, score, blocks, extra)",
+ 
+     "qsa_union(top_k, score, pools, tail)",
++    "qsa_indexer_topk(q, k, weights, mask)",
+ 
+     "unary(x)",
+ 
+@@ -1248,7 +1250,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "qwen4_gdn_conv(x, w, conv_w, hist, cache, z)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6889,6 +6891,45 @@ struct ggml_tensor * ggml_lightning_indexer(
+     return result;
+ }
+ 
++// ggml_qsa_indexer_topk
++
++struct ggml_tensor * ggml_qsa_indexer_topk(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * weights,
++        struct ggml_tensor  * mask,
++        int64_t               n_top) {
++
++    GGML_ASSERT(       q->type == GGML_TYPE_F32);
++    GGML_ASSERT(       k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
++    GGML_ASSERT( weights->type == GGML_TYPE_F32);
++    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
++    GGML_ASSERT(      q->ne[0] == k->ne[0]);
++    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
++    GGML_ASSERT(      q->ne[1] == weights->ne[0]);
++    GGML_ASSERT(      k->ne[1] == 1);
++    GGML_ASSERT(   mask->ne[1] == q->ne[2]);
++    GGML_ASSERT(      q->ne[2] == weights->ne[1]);
++    GGML_ASSERT( weights->ne[2] == 1);
++    GGML_ASSERT(    mask->ne[2] == 1);
++    GGML_ASSERT(      q->ne[3] == k->ne[3]);
++    GGML_ASSERT(      k->ne[3] == weights->ne[3]);
++    GGML_ASSERT( weights->ne[3] % mask->ne[3] == 0);
++    GGML_ASSERT(n_top > 0 && n_top <= 1024);
++
++    int64_t ne[4] = { n_top, q->ne[2], 1, q->ne[3] };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, 4, ne);
++
++    result->op     = GGML_OP_QSA_INDEXER_TOPK;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = weights;
++    result->src[3] = mask;
++
++    return result;
++}
++
+ // ggml_dsv4_hc_comb
+ 
+ struct ggml_tensor * ggml_dsv4_hc_comb(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a68db2a..96fc537 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -336,6 +336,17 @@ llama_context::llama_context(
+         }
+     }
+ 
++    // Phase 2c: fuse the indexer score and the top-k, so the [n_pool, n_tokens] score matrix never
++    // becomes a graph tensor. Only used on the sparse path. LLAMA_QWEN4_QSA_FUSED=0 forces off.
++    cparams.qsa_fused_indexer = true;
++    if (hparams.indexer_top_k > 0) {
++        const char * env = getenv("LLAMA_QWEN4_QSA_FUSED");
++        cparams.qsa_fused_indexer = env == nullptr || atoi(env) != 0;
++        if (cparams.qsa_fused_indexer) {
++            LLAMA_LOG_INFO("%s: QSA fused indexer+top-k enabled (LLAMA_QWEN4_QSA_FUSED)\n", __func__);
++        }
++    }
++
+     // with causal attention, the batch size is limited by the context size
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 0f65169..eb22e60 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -48,6 +48,7 @@ struct llama_cparams {
+     bool auto_ftkm;
+     bool qsa_union;          // build the device-side QSA union per 4-query tile (Phase 2a, opt-in)
+     bool qsa_sparse;         // consume the QSA union in the sparse FlashAttention kernel (Phase 2b, opt-in)
++    bool qsa_fused_indexer;  // score + exact top-k in one op, no score matrix (Phase 2c)
+     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 045b9f5..0579449 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1012,13 +1012,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+-    cb(score, "indexer_score", il);
+-
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
+ 
+     // Phase 2b: the sparse FA kernel consumes the union, so the dense [n_kv, n_tokens] mask is never
+     // built. The op requires a single stream, f16 K/V and a tile-aligned ubatch; anything else keeps
+@@ -1035,6 +1029,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     }
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+         inp_kpool->n_kv >= 16384 && n_tokens >= tile_q && n_tokens % tile_q == 0;
++
++    // Phase 2c: fused indexer + exact top-k. The score matrix is not built and the top-k runs inside
++    // the indexer op, which saves the [n_pool, n_tokens] write plus the radix read passes. Works only
++    // on the sparse path (nothing else consumes the scores there) and at the op's tiling (4 indexer
++    // heads, head size 128, f16 or f32 indexer cache).
++    const bool qsa_fused_topk = qsa_sparse && cparams.qsa_fused_indexer &&
++        (pooled->type == GGML_TYPE_F16 || pooled->type == GGML_TYPE_F32) &&
++        q->ne[0] == 128 && q->ne[1] == 4 && n_top_pool <= 1024;
++
++    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++    ggml_tensor * score = nullptr;
++    ggml_tensor * top_k = nullptr;
++    if (qsa_fused_topk) {
++        top_k = ggml_qsa_indexer_topk(ctx0, q, pooled, weights, inp_kpool->pool_mask, n_top_pool);
++        cb(top_k, "indexer_top_k", il);
++    } else {
++        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++        cb(score, "indexer_score", il);
++        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
++        cb(top_k, "indexer_top_k", il);
++    }
+     if (qsa_sparse) {
+         ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
+                 inp_kpool->tail_idxs, tile_q, 0);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2c8a744..ca4698e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -374,6 +374,7 @@ endif()
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+ llama_build(test-qsa-union.cpp LINK ggml)
+ llama_build(test-qsa-fa.cpp LINK ggml)
++llama_build(test-qsa-indexer.cpp LINK ggml)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+diff --git a/tests/test-qsa-indexer.cpp b/tests/test-qsa-indexer.cpp
+new file mode 100644
+index 0000000..b236a53
+--- /dev/null
++++ b/tests/test-qsa-indexer.cpp
+@@ -0,0 +1,192 @@
++// QSA Phase 2c: fused indexer + top-k against the two-op path (lightning_indexer + top_k).
++//
++// Both paths run in one graph on the same q/k/weights/mask. The fused op must pick exactly the
++// same live pool ids: its score kernel reproduces the lightning-indexer fma chain bit for bit, and
++// its selection uses the same total order (score desc, then smaller pool id). Invisible pools
++// (mask -inf) are not picks in either path.
++//
++// Usage: test-qsa-indexer [--n-pool N] [--n-tokens T] [--n-top K] [--seed S]
++//                         [--backend cpu|cuda] [--ties] [--degenerate]
++//
++// --ties       quantise q/k so many scores are exactly equal (exercises the tie rule)
++// --degenerate every live score identical and n_pool > n_top (exercises the LDS overflow fallback)
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-cuda.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++static void fail(const char * msg) {
++    fprintf(stderr, "FAIL: %s\n", msg);
++    exit(1);
++}
++
++int main(int argc, char ** argv) {
++    int64_t n_pool   = 4096;
++    int64_t n_tokens = 64;
++    int64_t n_top    = 512;
++    uint32_t seed    = 1234;
++    bool ties        = false;
++    bool degenerate  = false;
++    std::string backend_name = "cuda";
++
++    for (int i = 1; i < argc; ++i) {
++        if      (strcmp(argv[i], "--n-pool")   == 0 && i + 1 < argc) { n_pool   = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--n-tokens") == 0 && i + 1 < argc) { n_tokens = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--n-top")    == 0 && i + 1 < argc) { n_top    = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--seed")     == 0 && i + 1 < argc) { seed     = (uint32_t) atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--backend")  == 0 && i + 1 < argc) { backend_name = argv[++i]; }
++        else if (strcmp(argv[i], "--ties")     == 0) { ties = true; }
++        else if (strcmp(argv[i], "--degenerate") == 0) { degenerate = true; }
++        else { fail("bad argument"); }
++    }
++    if (n_tokens % 4 != 0) {
++        fail("n_tokens must be a multiple of 4");
++    }
++    if (n_top > n_pool) {
++        fail("n_top must not exceed n_pool");
++    }
++
++    ggml_backend_t backend = nullptr;
++    if (backend_name == "cuda") {
++        backend = ggml_backend_cuda_init(0);
++        if (!backend) {
++            fail("no CUDA backend");
++        }
++    } else {
++        backend = ggml_backend_cpu_init();
++    }
++
++    ggml_init_params params = { 256*1024*1024, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++
++    const int64_t idx_dim = 128;
++    const int64_t idx_head = 4;
++
++    ggml_tensor * q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, idx_dim, idx_head, n_tokens, 1);
++    ggml_tensor * k0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, idx_dim, 1, n_pool, 1);
++    ggml_tensor * w0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, idx_head, n_tokens, 1, 1);
++    ggml_tensor * m0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, n_tokens, 1, 1);
++
++    ggml_tensor * score  = ggml_lightning_indexer(ctx, q0, k0, w0, m0);
++    ggml_tensor * top_a  = ggml_top_k(ctx, score, n_top);
++    ggml_tensor * top_b  = ggml_qsa_indexer_topk(ctx, q0, k0, w0, m0, n_top);
++    ggml_set_name(top_a, "top_a");
++    ggml_set_name(top_b, "top_b");
++
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
++    ggml_build_forward_expand(gf, top_a);
++    ggml_build_forward_expand(gf, top_b);
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        fail("alloc failed");
++    }
++
++    {
++        std::mt19937 gen(seed);
++        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
++
++        std::vector<float> qd(ggml_nelements(q0));
++        for (auto & x : qd) {
++            x = degenerate ? 0.25f : dist(gen);
++            if (ties) x = std::round(x*8.0f)/8.0f;
++        }
++        ggml_backend_tensor_set(q0, qd.data(), 0, qd.size()*sizeof(float));
++
++        std::vector<ggml_fp16_t> kd(ggml_nelements(k0));
++        for (auto & x : kd) {
++            float v = degenerate ? 0.5f : dist(gen);
++            if (ties) v = std::round(v*8.0f)/8.0f;
++            x = ggml_fp32_to_fp16(v);
++        }
++        ggml_backend_tensor_set(k0, kd.data(), 0, kd.size()*sizeof(ggml_fp16_t));
++
++        std::vector<float> wd(ggml_nelements(w0), 1.0f/std::sqrt((float) idx_dim));
++        ggml_backend_tensor_set(w0, wd.data(), 0, wd.size()*sizeof(float));
++
++        // token t sees the first (t+1)/n_tokens of the pool, so both n_live < n_top and
++        // n_live >> n_top rows are exercised
++        std::vector<ggml_fp16_t> md((size_t) n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
++        for (int64_t t = 0; t < n_tokens; ++t) {
++            const int64_t live = std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
++            for (int64_t p = 0; p < live; ++p) {
++                md[p + t*n_pool] = ggml_fp32_to_fp16(0.0f);
++            }
++        }
++        ggml_backend_tensor_set(m0, md.data(), 0, md.size()*sizeof(ggml_fp16_t));
++    }
++
++    ggml_backend_graph_compute(backend, gf);
++
++    std::vector<int32_t> a(n_top*n_tokens), b(n_top*n_tokens);
++    ggml_backend_tensor_get(top_a, a.data(), 0, a.size()*sizeof(int32_t));
++    ggml_backend_tensor_get(top_b, b.data(), 0, b.size()*sizeof(int32_t));
++
++    int64_t n_bad_rows = 0, n_diff = 0, n_dup = 0, n_pad_bad = 0, n_out_of_range = 0;
++    for (int64_t t = 0; t < n_tokens; ++t) {
++        std::vector<int32_t> sa, sb;
++        // the reference top-k fills a short selection with invisible (-inf) columns, which are
++        // never picks; keep only the live ones on both sides
++        const int64_t live = std::min<int64_t>(n_pool, (n_pool*(t + 1))/n_tokens);
++        for (int64_t j = 0; j < n_top; ++j) {
++            const int32_t pa = a[j + t*n_top];
++            const int32_t pb = b[j + t*n_top];
++            if (pa >= 0 && pa < live) {
++                sa.push_back(pa);
++            }
++            if (pb >= 0) {
++                if (pb >= live) {
++                    ++n_out_of_range;
++                }
++                sb.push_back(pb);
++            } else {
++                n_pad_bad += (pb != -1) ? 1 : 0;
++            }
++        }
++        std::sort(sa.begin(), sa.end());
++        std::sort(sb.begin(), sb.end());
++        if (std::adjacent_find(sa.begin(), sa.end()) != sa.end() ||
++            std::adjacent_find(sb.begin(), sb.end()) != sb.end()) {
++            ++n_dup;
++        }
++        if (sa.size() != sb.size()) {
++            ++n_bad_rows;
++            n_diff += (int64_t) std::max(sa.size(), sb.size());
++            continue;
++        }
++        int64_t d = 0;
++        for (size_t i = 0; i < sa.size(); ++i) {
++            d += sa[i] != sb[i] ? 1 : 0;
++        }
++        if (d != 0) {
++            ++n_bad_rows;
++            n_diff += d;
++        }
++    }
++
++    printf("test-qsa-indexer: backend=%s n_pool=%lld n_tokens=%lld n_top=%lld ties=%d degenerate=%d\n",
++           backend_name.c_str(), (long long) n_pool, (long long) n_tokens, (long long) n_top,
++           (int) ties, (int) degenerate);
++    printf("  rows with a different selected set: %lld / %lld   symmetric diff %lld   dup-rows %lld   bad-pad %lld   out-of-range %lld\n",
++           (long long) n_bad_rows, (long long) n_tokens, (long long) n_diff,
++           (long long) n_dup, (long long) n_pad_bad, (long long) n_out_of_range);
++
++    const bool ok = n_bad_rows == 0 && n_dup == 0 && n_pad_bad == 0 && n_out_of_range == 0;
++    printf("  %s\n", ok ? "SELECTION PARITY OK" : "SELECTION PARITY FAILED");
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++    return ok ? 0 : 1;
++}
+-- 
+2.43.0
+

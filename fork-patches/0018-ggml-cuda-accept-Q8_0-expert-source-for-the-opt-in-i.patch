@@ -1,0 +1,194 @@
+From bd2ede2497947dda17dbc8b9b4ebfbccc1ac7257 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 04:14:54 -0800
+Subject: [PATCH 18/42] ggml-cuda: accept Q8_0 expert source for the opt-in i4r
+ repack (Q8 trunk quality preset)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu     | 14 +++++++---
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cu | 14 +++++++---
+ ggml/src/ggml-cuda/moe-i4r.cu       | 41 ++++++++++++++++++++++-------
+ src/models/qwen4exp.cpp             | 23 ++++++++++++----
+ 4 files changed, 71 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index cc32fee..de9f39a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1107,13 +1107,19 @@ static size_t ggml_backend_cuda_qwen4_sidecar_prepare(const ggml_tensor * gate,
+     if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+         return 0;
+     }
+-    const auto matches = [ctx](const ggml_tensor * t, ggml_type type, int k, int n) {
+-        return t && t->type == type && t->ne[0] == k && t->ne[1] == n && t->ne[2] == 256 && t->ne[3] == 1 &&
++    const auto matches = [ctx](const ggml_tensor * t, int k, int n) {
++        return t && t->ne[0] == k && t->ne[1] == n && t->ne[2] == 256 && t->ne[3] == 1 &&
+             t->data && !t->view_src && ggml_is_contiguous(t) && t->buffer && ggml_backend_buffer_is_cuda(t->buffer) &&
+             static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx->device;
+     };
+-    if (!matches(gate, GGML_TYPE_Q4_K, 2048, 512) || !matches(up, GGML_TYPE_Q4_K, 2048, 512) ||
+-            (!matches(down, GGML_TYPE_Q4_K, 512, 2048) && !matches(down, GGML_TYPE_Q6_K, 512, 2048))) {
++    // The i4r repack reads whatever the loaded trunk holds: Q4_K (or Q6_K down) from a
++    // Q4_K_M trunk, or Q8_0 from a Q8_K_XL trunk (same int4 experts, lower source loss).
++    const bool gu_ok = matches(gate, 2048, 512) && matches(up, 2048, 512) && gate->type == up->type &&
++        (gate->type == GGML_TYPE_Q4_K || (i4r && gate->type == GGML_TYPE_Q8_0));
++    const bool down_ok = matches(down, 512, 2048) &&
++        (down->type == GGML_TYPE_Q4_K || down->type == GGML_TYPE_Q6_K ||
++         (i4r && down->type == GGML_TYPE_Q8_0));
++    if (!gu_ok || !down_ok) {
+         return 0;
+     }
+     auto & sidecars = i4r ? ctx->qwen4_i4r : ctx->qwen4_w4a16;
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+index eb33d7c..7f566f9 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+@@ -415,10 +415,18 @@ bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op) {
+         return t && t->type == type && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == n2 && t->ne[3] == 1 &&
+             ggml_is_contiguous(t);
+     };
+-    return op->ne[0] == hidden && op->ne[2] == 1 && op->ne[3] == 1 &&
++    // Q4_K/Q6_K are the default trunks; Q8_0 is accepted for the opt-in i4r int4 expert path,
++    // which is the only graph that creates this op for a Q8 trunk (see qwen4exp.cpp). On that
++    // path the repacked int4 weights replace the Q8 projections; Q8_0 remains a valid fallback
++    // for the per-expert MMQ when the repack was skipped.
++    const ggml_tensor * gu = op->src[2];
++    const bool gu_type_ok = gu && (gu->type == GGML_TYPE_Q4_K || gu->type == GGML_TYPE_Q8_0) &&
++        op->src[3] && op->src[3]->type == gu->type;
++    return gu_type_ok && op->ne[0] == hidden && op->ne[2] == 1 && op->ne[3] == 1 &&
+         matches(0, GGML_TYPE_F32, hidden, op->ne[1], 1) && matches(1, GGML_TYPE_F32, hidden, experts, 1) &&
+-        matches(2, GGML_TYPE_Q4_K, hidden, width, experts) && matches(3, GGML_TYPE_Q4_K, hidden, width, experts) &&
+-        (matches(4, GGML_TYPE_Q4_K, width, hidden, experts) || matches(4, GGML_TYPE_Q6_K, width, hidden, experts));
++        matches(2, gu->type, hidden, width, experts) && matches(3, gu->type, hidden, width, experts) &&
++        (matches(4, GGML_TYPE_Q4_K, width, hidden, experts) || matches(4, GGML_TYPE_Q6_K, width, hidden, experts) ||
++         matches(4, GGML_TYPE_Q8_0, width, hidden, experts));
+ #else
+     GGML_UNUSED(cc);
+     GGML_UNUSED(op);
+diff --git a/ggml/src/ggml-cuda/moe-i4r.cu b/ggml/src/ggml-cuda/moe-i4r.cu
+index a7d3e23..911bc8d 100644
+--- a/ggml/src/ggml-cuda/moe-i4r.cu
++++ b/ggml/src/ggml-cuda/moe-i4r.cu
+@@ -112,6 +112,19 @@ __device__ __forceinline__ float original_value(const block_q6_K & b, int k) {
+     return (__half2float(b.d) * b.scales[k / 16]) * q;
+ }
+ 
++// Q8_0 source (32-element blocks): the int4 experts are repacked from whatever the GGUF
++// holds, so a Q8_K_XL trunk yields Q8-sourced int4 weights instead of Q4-sourced ones.
++__device__ __forceinline__ float original_value(const block_q8_0 & b, int k) {
++    return __half2float(b.d) * float(b.qs[k]);
++}
++
++// Dequantised source element `k` of one row. QB is the source block length (QK_K or
++// QK8_0); every supported block is a power of two, so this is a shift and a mask.
++template<typename Block, int QB>
++__device__ __forceinline__ float source_value(const Block * row, int k) {
++    return original_value(row[k / QB], k % QB);
++}
++
+ __device__ __forceinline__ int quantize(float v, float scale) {
+     return max(-8, min(7, int(nearbyintf(v / (scale == 0.f ? 1.f : scale)))));
+ }
+@@ -121,7 +134,7 @@ __device__ __forceinline__ float multiplier(int candidate) {
+     return mult[candidate];
+ }
+ 
+-template<typename Block, int K, int N, int SourceN>
++template<typename Block, int QB, int K, int N, int SourceN>
+ __global__ void repack(const Block * source, Matrix dest, const float * su, const float * sv, int row_offset) {
+     // XOR swizzle keeps row and column vectors coalesced across LDS banks.
+     __shared__ float rotated[Group][Group];
+@@ -133,12 +146,12 @@ __global__ void repack(const Block * source, Matrix dest, const float * su, cons
+ 
+     for (int row = wave; row < Group; row += Threads / Wave) {
+         const int out = n0 + row;
+-        const Block & b = source[(size_t(expert * SourceN + out) * K + k0) / QK_K];
++        const Block * src_row = source + size_t(expert * SourceN + out) * (K / QB);
+         Float4 values;
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const int col = lane * 4 + j;
+-            values[j] = original_value(b, k0 % QK_K + col) * su[k0 + col] * sv[row_offset + out];
++            values[j] = source_value<Block, QB>(src_row, k0 + col) * su[k0 + col] * sv[row_offset + out];
+         }
+         hadamard(values);
+ #pragma unroll
+@@ -456,18 +469,28 @@ bool ggml_cuda_qwen4_i4r_repack(void * packed, const ggml_tensor * gate, const g
+     }
+     const dim3 gu_grid(Hidden / Group, Intermediate / Group, Experts);
+     const Matrix gu = matrix_view(packed, false, has_down);
+-    repack<block_q4_K, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
+-            static_cast<const block_q4_K *>(gate->data), gu, device->input, device->gate_up, 0);
+-    repack<block_q4_K, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
+-            static_cast<const block_q4_K *>(up->data), gu, device->input, device->gate_up, Intermediate);
++    if (gate->type == GGML_TYPE_Q8_0) {
++        repack<block_q8_0, QK8_0, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
++                static_cast<const block_q8_0 *>(gate->data), gu, device->input, device->gate_up, 0);
++        repack<block_q8_0, QK8_0, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
++                static_cast<const block_q8_0 *>(up->data), gu, device->input, device->gate_up, Intermediate);
++    } else {
++        repack<block_q4_K, QK_K, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
++                static_cast<const block_q4_K *>(gate->data), gu, device->input, device->gate_up, 0);
++        repack<block_q4_K, QK_K, Hidden, 2 * Intermediate, Intermediate><<<gu_grid, Threads, 0, stream>>>(
++                static_cast<const block_q4_K *>(up->data), gu, device->input, device->gate_up, Intermediate);
++    }
+     if (has_down) {
+         const dim3 down_grid(Intermediate / Group, Hidden / Group, Experts);
+         const Matrix dn = matrix_view(packed, true, has_down);
+         if (down->type == GGML_TYPE_Q4_K) {
+-            repack<block_q4_K, Intermediate, Hidden, Hidden><<<down_grid, Threads, 0, stream>>>(
++            repack<block_q4_K, QK_K, Intermediate, Hidden, Hidden><<<down_grid, Threads, 0, stream>>>(
+                     static_cast<const block_q4_K *>(down->data), dn, device->mid, device->output, 0);
++        } else if (down->type == GGML_TYPE_Q8_0) {
++            repack<block_q8_0, QK8_0, Intermediate, Hidden, Hidden><<<down_grid, Threads, 0, stream>>>(
++                    static_cast<const block_q8_0 *>(down->data), dn, device->mid, device->output, 0);
+         } else {
+-            repack<block_q6_K, Intermediate, Hidden, Hidden><<<down_grid, Threads, 0, stream>>>(
++            repack<block_q6_K, QK_K, Intermediate, Hidden, Hidden><<<down_grid, Threads, 0, stream>>>(
+                     static_cast<const block_q6_K *>(down->data), dn, device->mid, device->output, 0);
+         }
+     }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index b308b6a..afff2eb 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1250,6 +1250,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     const auto & layer = model.layers[il];
+     ggml_tensor * moe_out = nullptr;
+     const char * env = std::getenv("LLAMA_MOE_FFN_QWEN4");
++    // The fused MoE op is also the host of the opt-in i4r int4 expert path. With a Q8 trunk
++    // the expert tensors are Q8_0, so only offer the fused op for them while i4r is enabled
++    // (the repacked int4 experts then replace the Q8 projections). The default Q8 path stays
++    // on the regular build_moe_ffn graph.
++    static const bool i4r_opt_in = [] {
++        const char * v = std::getenv("LLAMA_HIP_QWEN4_I4R");
++        return v && std::strcmp(v, "1") == 0;
++    }();
+     if ((!env || std::strcmp(env, "0") != 0) && cur->ne[1] >= 128 &&
+         cur->type == GGML_TYPE_F32 && cur->ne[0] == 2048 && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
+         n_expert == 256 && n_expert_used == hparams.n_expert_used(il) &&
+@@ -1271,11 +1279,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+                    prec_policy.prec_acc.find(w) == prec_policy.prec_acc.end() &&
+                    prec_policy.prec_src1.find(w) == prec_policy.prec_src1.end();
+         };
+-        if (has_weight(layer.ffn_gate_inp, GGML_TYPE_F32, 2048, 256, 1) &&
+-            has_weight(layer.ffn_up_exps, GGML_TYPE_Q4_K, 2048, 512, 256) &&
+-            has_weight(layer.ffn_gate_exps, GGML_TYPE_Q4_K, 2048, 512, 256) &&
+-            (has_weight(layer.ffn_down_exps, GGML_TYPE_Q4_K, 512, 2048, 256) ||
+-             has_weight(layer.ffn_down_exps, GGML_TYPE_Q6_K, 512, 2048, 256))) {
++        const bool gu_q4 = has_weight(layer.ffn_up_exps, GGML_TYPE_Q4_K, 2048, 512, 256) &&
++                           has_weight(layer.ffn_gate_exps, GGML_TYPE_Q4_K, 2048, 512, 256);
++        const bool gu_q8 = i4r_opt_in &&
++                           has_weight(layer.ffn_up_exps, GGML_TYPE_Q8_0, 2048, 512, 256) &&
++                           has_weight(layer.ffn_gate_exps, GGML_TYPE_Q8_0, 2048, 512, 256);
++        const bool down_ok =
++            has_weight(layer.ffn_down_exps, GGML_TYPE_Q4_K, 512, 2048, 256) ||
++            has_weight(layer.ffn_down_exps, GGML_TYPE_Q6_K, 512, 2048, 256) ||
++            (i4r_opt_in && has_weight(layer.ffn_down_exps, GGML_TYPE_Q8_0, 512, 2048, 256));
++        if (has_weight(layer.ffn_gate_inp, GGML_TYPE_F32, 2048, 256, 1) && (gu_q4 || gu_q8) && down_ok) {
+             ggml_tensor * fused = ggml_moe_ffn_qwen4(ctx0, cur, layer.ffn_gate_inp, layer.ffn_up_exps,
+                     layer.ffn_gate_exps, layer.ffn_down_exps, nullptr, nullptr, nullptr,
+                     n_expert_used, true, hparams.expert_weights_scale);
+-- 
+2.43.0
+

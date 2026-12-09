@@ -1,0 +1,690 @@
+From c145b73201f8f2492f7eaf49777f4fdc9f2537f1 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 16:50:04 -0800
+Subject: [PATCH 21/42] ggml-cuda: fused MoE epilogue adapted from Gufo MIT
+ (quality-neutral, -312 launches/pass; Gufo attribution in NOTICE)
+
+---
+ NOTICE                                        |  35 +++
+ docs/gufo-port-report.md                      | 205 ++++++++++++++++++
+ ggml/include/ggml.h                           |   6 +-
+ ggml/src/ggml-cuda/fusion.cu                  |   2 +-
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cu           |  20 +-
+ ggml/src/ggml-cuda/moe-i4r.cu                 |   2 +-
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu  |  47 +++-
+ ggml/src/ggml-cuda/moe-weighted-reduction.cuh |   2 +
+ ggml/src/ggml.c                               |  12 +-
+ src/models/qwen4exp.cpp                       |  76 +++++--
+ tests/test-backend-ops.cpp                    |   2 +-
+ 11 files changed, 379 insertions(+), 30 deletions(-)
+ create mode 100644 NOTICE
+ create mode 100644 docs/gufo-port-report.md
+
+diff --git a/NOTICE b/NOTICE
+new file mode 100644
+index 0000000..122c65f
+--- /dev/null
++++ b/NOTICE
+@@ -0,0 +1,35 @@
++Third-party notices for this llama.cpp fork
++============================================
++
++gufo (https://github.com/gufo-org/gufo), v0.40.0, commit 37f2000
++-----------------------------------------------------------------
++Parts of the Qwen4 fused-MoE reduction in this fork are adapted from gufo's
++MoeEpilogueKernel / MoeEpilogueVec4Kernel
++(src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp):
++
++  - ggml/src/ggml-cuda/moe-weighted-reduction.cu
++  - ggml/src/models/qwen4exp.cpp (build_layer_ffn)
++
++gufo is distributed under the MIT license, reproduced below:
++
++  MIT License
++
++  Copyright (c) 2026 gufo contributors
++
++  Permission is hereby granted, free of charge, to any person obtaining a copy
++  of this software and associated documentation files (the "Software"), to deal
++  in the Software without restriction, including without limitation the rights
++  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++  copies of the Software, and to permit persons to whom the Software is
++  furnished to do so, subject to the following conditions:
++
++  The above copyright notice and this permission notice shall be included in all
++  copies or substantial portions of the Software.
++
++  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++  SOFTWARE.
+diff --git a/docs/gufo-port-report.md b/docs/gufo-port-report.md
+new file mode 100644
+index 0000000..8a0373c
+--- /dev/null
++++ b/docs/gufo-port-report.md
+@@ -0,0 +1,205 @@
++# Borrowing Gufo kernels — inventory, port #1, validation
++
++Date: 2026-12-06. Box: `lide-ROG-Flow-Z13-GZ302EA` (gfx1151, 40 CU, 121 GiB),
++ROCm 10.1, llama.cpp fork HEAD `4f2bfb7` (`v1.1-qsa`).
++Reference: **gufo v0.40.0**, commit `37f2000`, shallow clone at
++`/home/lide/Projects/qwen4-gfx1151-engine/gufo-ref/` (read-only, not modified).
++Gufo is MIT (`Copyright (c) 2026 gufo contributors`); the notice is kept in
++`llama.cpp/NOTICE` and in each adapted file.
++
++> TL;DR — Ported the one genuinely low-risk piece first: gufo's **fused MoE
++> epilogue** (routed top-8 sum + sigmoid-gated shared expert in the reduction).
++> It is quality-neutral (PPL −0.09 % en / −0.13 % zh, greedy bit-identical,
++> 31/32 gate) and removes 312 `k_bin_bcast` launches per 2 passes, but it is
++> only **+0.3–0.9 % pp8192** because the reduction takes over the shared-expert
++> read. The large gufo wins are the routed F16-WMMA MoE and the fused attention
++> projection; both are L-effort with real risk, and our own W4A16 measurement
++> says naively re-using our F16 WMMA path *loses* 5 %. They are listed as
++> remaining candidates with expected gains and evidence.
++
++---
++
++## 1. Inventory: gufo's Qwen4 kernels vs our dirty areas
++
++Source tree: `gufo-ref/src/models/qwen4_35b_a3b/kernels/rocm/`
++(`kernels.hip.cpp` 446 KB, `kernels.hpp`, `executor.cpp`, `mmq/`).
++Qwen4 geometry (gufo `Config::Profile()`): 40 layers, hidden 2048, HC rank 256,
++HC dim 8192, 16 q / 2 kv heads × 256, expert FF 512, 256 experts / top 8,
++MTP head `blk.40`.
++
++| # | gufo kernel (file:line) | shape / work | gufo approach (read) | our current path (per pp8192 pass) | expected pp8192 gain | effort | risk |
++|---|---|---|---|---|---|---|---|
++| A | `RoutedGatedF16Gemm` + `RoutedF16Gemm` (`kernels.hip.cpp:8612/8571`, kernel `:5625–6718`) | gate/up 2048×512×E, down 512×2048×E, 128-row token tiles | compact (token,slot) by expert, 16-row padded buckets; weights dequantized **exactly** Q4_K/Q5_K→F16 in LDS, F16 WMMA, F32 accum; paired gate/up+SiLU, F16 intermediate, F16 down out | `mul_mat_q` MMQ int8 per expert, F32 gate/up/down intermediates (`mmq.cu:513`); MoE ≈ **1.9–2.1 s/pass** (Q4_K 32-tile 1.24 s + Q6_K 32-tile 0.36 s + part of 128-tile) | **300–700 ms (+6–13 %)** if their kernel reaches ~12–15 TF/s useful vs our 8.35 | L (~1 kLOC: kernel + `RoutedCompact` + pad_bounds/tiles) | **high** — exact-dequant F16 WMMA is the opposite of our W4A16 result (our F16 WMMA path was −5.4 %, 7.85 vs 8.35 TF/s); needs their tile schedule, not a wrapper. Down is Q4_K/Q6_K here, not Q5_1/Q8_0; Q6_K not supported by their kernel |
++| B | `AttentionF16Gemm` (`:9323`, uses `DenseF16GEMMKernel` `:8710`) | QKV+gate [9216×2048] × P; 256-row tiles per head | one GEMM launch writes Q/gate, does per-head RMSNorm q/k, RoPE (+YaRN), stores K/V cache; no qkv tensor round-trip | Lt f16 QKV+gate GEMM, then `rms_norm_mul_rope` 24 ms + `cpy_scalar` 25 ms + conversions ~30 ms + qkv write/read | **150–200 ms (+3–4 %)** | L (new fused op + graph/KV wiring) | high — cache layout, positions, YaRN, graph plumbing |
++| C | `DenseF16SsmGemm` (`:9513`) | SSM Q8_0 [12288×2048] × P + 4-tap conv | projection fused with conv epilogue; only QKV rows needed at tile boundaries written | `build_lora_mm` + `ssm_conv_long_token_split_f32` **110 ms/pass** + qkv traffic | **80–120 ms (+1.5–2.3 %)** | L | medium — GDN state/checkpoints |
++| D | `WmmaCausalAttentionKernel` (`:4341`, launch `:10172`) | 4 queries × 8 heads packed rows, sparse union | WMMA causal attention over packed sparse rows (their QSA equivalent) | `flash_attn_ext_f16<256,256,16,8>` **411 ms/pass**; our QSA sparse already uses 4q×8h row indirection (`fattn-qsa.cu`), +18 % at 32K, −0.7 % at 8K | small at 8K; **200–300 ms (+4–6 %)** at 32K+ | L | high — whole attention rewrite; our QSA already covers long context |
++| E | `HcMixQ8Fused` (`:8141`) | decode 1–8 tokens, 4×2048 streams, rank 256 | one launch = combine+norm+Q8 quant → down Q8_0 → SiLU+Q8 → up Q8_0 → mix epilogue; state in device counters | separate HC post/norm + Lt down + silu + Lt up + pre-gated (decode) | **tg +3.6–4.6 %** (gufo), pp ≈ 0 | L (needs Q8_0 shadow of BF16 HC weights + state) | medium |
++| F | `HcMixF16Gemm` (`:9364`) | up [8192×256] + mix epilogue | WMMA GEMM with mix epilogue (Epi=1) | **already implemented**: `qwen4_hc_up_gate_mix_kernel` (`dsv4-hc.cu:689`, commit `cb0a41b`, +1.77 %) | none (parity gap closed) | — | — |
++| G | `HcDownF16Gemm` (`:8447`) | down [260/256×8192] + SiLU + F16 out | WMMA GEMM epilogue | Lt down (f32) + scale + silu (~0.02–0.04 s/pass) | <1 % | M | low, but no real win: our Lt beats rocBLAS 1.65×, custom WMMA was parity |
++| H | Q5_K 128-row routed down (`RoutedF16Gemm`, tile_rows=128) | down 512×2048×E | Q5_K high-bit decode, F16 out | **N/A**: our GGUF has no Q5_K (283 Q4_K, 61 Q6_K, 324 F32, 213 BF16, 1 Q5_0). Gufo's headline +15 % pp is specific to UD-Q4_K_XL's Q5_K down; their KL 0.0348→0.0289 also comes from that format | N/A unless experts are re-quantized to Q5_K (then A applies) | — | — |
++| I | `MoeEpilogueKernel` / `MoeEpilogueVec4Kernel` (`:3845/3893`) | top-8 weighted sum + sigmoid(gate)·shared, float4 | fold shared expert into reduction; also `RouterTopKKernel` 1024-expert shared-mem router | reduction 200 ms/pass + sigmoid 16 + mul 23 + add 22 ms/pass | **~+0.5 %** (ported, measured below) | S | low |
++| J | MTP accounting (`executor.cpp`, `mtp_policy.hpp`, draft-token counters) | per-request draft/accepted accounting, `draft_limit=7`, Q5_K→Q8_0 head re-encode | no speed; acceptance benchmark (56 % here) | MTP 50–52 tok/s, 30/32 gate | diagnostics/tuning only | S–M | low |
++
++Other gufo items checked and **not** applicable / already done: one-launch
++prefill HC mixer (`HcMixF16Gemm`, done), post+norm fusion (`HcCombine`, our
++`dsv4_hc_post_norm_fused`), grouped raster tile order (only matters for
++P ≥ 4096; our canonical `-ub 1024`), `PrefetchRanges` (MALL hint; P≤1024
++working set), sparse-mask word compaction (gufo measured it negative),
++`W8A8GemmWave64` (gufo rejected it as noise).
++
++### Why chunking is not the gap
++Tested on HEAD: pp8192 with `-ub 1024` 1484.8, `-ub 4096` 1508.9,
++`-ub 8192` 1517.3 (+1.6/+2.2 %, within thermal drift). Gufo's single 8192-token
++chunk is not what buys its 2564 tok/s.
++
++### Current per-kernel profile (HEAD, pp8192 `-ub 1024`, 2-pass trace halved)
++
++| ms/pass | kernel |
++|---:|---|
++| 1241 | `mul_mat_q<Q4_K,32>` (MoE gate/up/down) |
++| 555 | `mul_mat_q<Q4_K,128>` |
++| 454 | `Cijk MT96x128x64` (Lt f16 dense) |
++| 421 | `gated_delta_net_cuda<128>` |
++| 411 | `flash_attn_ext_f16<256,256,16,8>` |
++| 358 | `mul_mat_q<Q6_K,32>` (MoE) |
++| 275 | `Cijk MT96x96x32` (BSS bf16) |
++| 272 | `dsv4_hc_post_norm_fused<true,true>` |
++| 200 | `moe_weighted_reduction_top8_f32` |
++| 188 | `hc_up_wmma::qwen4_hc_up_gate_mix_kernel` |
++| 110 | `ssm_conv_long_token_split<4,128,32>` |
++| 80 | `qwen4_gdn_rms_sigmoid_quantize` |
++| ~153 | all `convert_unary_cont_vec4` |
++| ~180 | all `quantize_mmq_q8_1` |
++| ~~58~~ 21 | `k_bin_bcast` (after port) |
++
++Total kernel time 5.37 s/pass. MoE is ~40 % of it; that is where gufo's lead is.
++
++---
++
++## 2. Port #1 — fused MoE epilogue (adapted from gufo `MoeEpilogue*`)
++
++### What changed (all uncommitted)
++| file | change |
++|---|---|
++| `ggml/include/ggml.h`, `ggml/src/ggml.c` | `ggml_moe_ffn_qwen4()` takes optional `shared_out [n_embd, n_tokens]` / `shared_gate [1, n_tokens]`; stored in `src[8]`/`src[9]` (biases stay `src[5..7]`). Shape/type asserts. |
++| `ggml/src/ggml-cuda/moe-weighted-reduction.{cu,cuh}` | top-8 and generic reductions take `shared`/`shared_gate`; `out = routed_sum + (1/(1+exp(-gate))) * shared`, float4 path. File header points at gufo, MIT, `NOTICE`. |
++| `ggml/src/ggml-cuda/moe-ffn-qwen4.cu` | passes `src[8]/src[9]` to the reduction; `supports_op` validates the optional tensors; i4r/W4A16 paths assert they are absent. |
++| `ggml/src/ggml-cuda/fusion.cu`, `moe-i4r.cu`, `tests/test-backend-ops.cpp` | call-site updates for the new reduction signature / constructor. |
++| `src/models/qwen4exp.cpp` | `build_layer_ffn` builds the shared expert first, passes it to the fused MoE when eligible, and drops the separate `sigmoid → mul → add`; `LLAMA_HIP_QWEN4_MOE_EPILOGUE=0` restores the old graph. Fusion is disabled when i4r/W4A16 are opted in. |
++| `NOTICE` (new, repo root) | gufo MIT notice + list of adapted files. |
++| project `LICENSE-NOTES.md` | gufo v0.40.0 acknowledgement for `NOTICE`, adapted files and `gufo-ref/`. |
++
++Gate: `ggml_cuda_moe_ffn_qwen4_supported()` is gfx1151-only; the graph only
++attaches the shared tensors when the op is supported, otherwise the old
++sigmoid/mul/add graph is built. `LLAMA_HIP_QWEN4_MOE_EPILOGUE` defaults on.
++
++### Why the gain is small
++The old graph did `mul(shared, sigmoid(gate))` (write 8 MB/layer/chunk) then
++`add(routed, gated)` (read both, write 8 MB). The fused reduction removes the
++intermediate write/read but now reads the shared tensor itself, so only one
++8 MB write+read is actually removed. At 200 GB/s that is ~26 ms/pass, and the
++reduction itself grows ~6 ms/pass from the extra read. Predicted ≈ +0.4 %.
++
++---
++
++## 3. Parity evidence
++
++Same binary, `LLAMA_HIP_QWEN4_MOE_EPILOGUE=0` vs `1`, f16 KV, `-fa on`.
++
++| check | off | on | verdict |
++|---|---|---|---|
++| WikiText-2 PPL (`-c 16384 --chunks 8`) | 5.7846 ± 0.05527 | 5.7793 ± 0.05518 | **−0.09 %**, inside noise |
++| zh PPL (`qsa2b-data/zh.txt`, same flags) | 12.0923 ± 0.15601 | 12.0763 ± 0.15570 | **−0.13 %**, inside noise |
++| greedy 96 tok, `--temp 0 --seed 1234` | — | — | generated text **identical** (only load-spinner/timing lines differ) |
++| 32-case gate (server `-c 131072`, f16 KV) | baseline 31/32 | **31/32** (tools 12/12, json 7/8, code 8/8, needle 4/4; fails only `json/string_array`, same as HEAD) | pass |
++| needle 8K/32K/64K/128K | 4/4 | 4/4 (45.2 s total) | pass |
++| `test-backend-ops -o MOE_FFN_QWEN4` | — | 2/2 CPU-vs-ROCm OK | pass |
++
++The shared-epilogue variant has no CPU reference in `test-backend-ops` (the op
++is only created for the ROCm device), so it is covered by the end-to-end gates
++above; the base op (touched signature) is covered by the 2/2 test.
++
++## 4. Speed (mandatory protocol)
++
++Pristine HEAD binary snapshot: `/tmp/head-bin` (copied before patching, still
++reports `build: 4f2bfb7 (21)`), patched binary `build-hip/bin`. One GPU job at a
++time; `/var/log/strix-monitor.log` and `rocm-smi --showpids` checked before each
++campaign (no foreign KFD PIDs; a leftover `qwen4-loom.service` that appeared at
++15:44 was stopped by systemd at 15:46 and never returned during timed runs).
++Temps 38–60 °C, no throttle. `llama-bench -p 8192 -n 0 -ngl 999 -t 8 -b 4096
++-ub 1024 -fa on`, counterbalanced.
++
++| campaign | A (HEAD) tok/s | B (patched) tok/s | delta |
++|---|---|---|---|
++| 1: r=1, A/B/B/A/A/B, start 39 °C | 1501.30, 1488.34, 1489.36 | 1503.17, 1504.17, 1486.41 | median **+0.93 %** |
++| 2: r=2, A/B/B/A/A/B/B/A, start 38 °C | 1495.14, 1492.43, 1490.16, 1495.33 | 1501.21, 1495.77, 1493.72, 1504.75 | median **+0.31 %**, mean +0.37 % |
++| combined | median 1492.43, mean 1493.15 | median 1501.21, mean 1498.46 | **median +0.59 %, mean +0.36 %** |
++
++Kernel-level confirmation (same binary, env 0/1, 2 passes at pp2048): `k_bin_bcast`
++710 → 398 launches (−312), 29.5 → 10.6 ms; `moe_weighted_reduction_top8_f32`
++99.2 → 111.4 ms (absorbs the shared read); total kernel time flat within
++profiling overhead. This matches the +0.3–0.6 % end-to-end result.
++
++Verdict: real but small, below the ±0.5 % run-to-run noise of the box and its
++thermal drift; keep default-on because it is bit-exact on greedy and removes
++launches, but do **not** count it as a headline win.
++
++---
++
++## 5. Negative / rejected before porting
++
++- **Q5_K routed-down kernel**: no Q5_K tensors in `Qwen4-35B-A3B-Q4_K_M.gguf`.
++  The +15 % gufo reports is for their UD-Q4_K_XL down (`Q5_1`/`Q5_K`/`Q8_0`)
++  with a different format; porting it as-is cannot run on our file.
++- **Our F16-WMMA route for MoE**: already measured on this box — W4A16
++  symmetric-int4 F16 WMMA was 1085–1087 vs 1147–1152 tok/s (−5.4 %) and KL 0.30.
++  A Q4_K exact-dequant copy of the same kernel would add dequant work at the
++  same F16 MMA rate, so it is *not* the cheap path to gufo's MoE number; it needs
++  gufo's tuned 128-row kernel and its compacted routing (candidate A).
++- **Larger ubatch / 8192-token chunk**: only +1.6–2.2 %, not the gap.
++- **HcMixF16Gemm / HcCombine**: already in our tree; no gap.
++- **HcDownF16Gemm**: our Lt HC-down is 1.65× rocBLAS and a custom WMMA measured
++  at parity; fusing SiLU is worth <0.05 s/pass.
++- **Wave64 W8A8**, **sparse-mask compaction**: gufo itself rejected / measured
++  negative.
++
++---
++
++## 6. Remaining candidate list (ranked by expected pp8192 gain)
++
++1. **Routed F16-WMMA experts (gufo `RoutedGatedF16Gemm` + `RoutedF16Gemm`)** —
++   300–700 ms/pass (+6–13 %), L, high risk. Only keystone left for MoE; needs
++   exact Q4_K/Q6_K dequant in LDS and gufo's 128-row bucket schedule. Validate
++   PPL/quality before timing; our W4A16 result is the warning sign.
++2. **Fused attention projection (gufo `AttentionF16Gemm`)** — 150–200 ms/pass
++   (+3–4 %), L, high risk (KV cache/rope/graph).
++3. **SSM projection fused with conv (`DenseF16SsmGemm`)** — 80–120 ms
++   (+1.5–2.3 %), L, medium.
++4. **One-launch decode HC mixer (`HcMixQ8Fused`)** — tg +3.6–4.6 %, L, medium;
++   needs Q8_0 HC weight shadows.
++5. **Packed sparse-row WMMA attention** — small at 8K, +4–6 % at 32K+; our QSA
++   already covers this axis, only worth it if sparse decode/prefill is extended.
++6. **MTP draft accounting** — no speed; gives acceptance stats to tune MTP.
++7. **Q5_K experts** (re-quantize down/up to Q5_K + gufo's kernel) — would unlock
++   the +15 %/KL-improvement route but is a format/quality project, not a port.
++
++## 7. Repro
++
++```sh
++export LD_LIBRARY_PATH=/opt/rocm/core-10.1/lib:/opt/rocm/lib
++cd /home/lide/Projects/qwen4-gfx1151-engine/llama.cpp
++cmake --build build-hip --target llama-bench llama-cli llama-server llama-perplexity test-backend-ops -j 24
++
++# parity
++LLAMA_HIP_QWEN4_MOE_EPILOGUE=0 ./build-hip/bin/llama-perplexity -m $MODEL \
++  -f /home/lide/qsa2b-data/wikitext-2-raw/wiki.test.raw -c 16384 --chunks 8 -ngl 999 -fa on
++# ... repeat with =1; then zh.txt; then llama-cli --temp 0 -st; then the 32-case gate.
++
++# speed (pristine snapshot /tmp/head-bin vs patched), ABBA
++/tmp/abba_epi2.sh   # 4 rounds, r=2, logs /tmp/abba_epi2.csv
++```
++
++Artifacts on the box: `/tmp/prof-head` (HEAD kernel trace), `/tmp/prof-epi`,
++`/tmp/prof-ab-{0,1}`, `/tmp/abba_epi{,2}.csv`, `/tmp/head-bin`,
++`/tmp/quality-epi.json`. Gufo reference is `gufo-ref/` (v0.40.0, `37f2000`),
++untouched.
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index f94d39f..d22e0e6 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1365,6 +1365,8 @@ extern "C" {
+     // cur/result: [n_embd, n_tokens], gate_inp: [n_embd, n_expert].
+     // up/gate: [n_embd, n_ff, n_expert], down: [n_ff, n_embd, n_expert].
+     // Optional expert biases are F32 [n_out, n_expert].
++    // Optional shared_out [n_embd, n_tokens] and shared_gate [1, n_tokens] add the
++    // sigmoid-gated shared expert inside the reduction (gufo MoeEpilogue).
+     GGML_API struct ggml_tensor * ggml_moe_ffn_qwen4(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * cur,
+@@ -1377,7 +1379,9 @@ extern "C" {
+             struct ggml_tensor  * down_b,
+             int32_t               top_k,
+             bool                  norm_w,
+-            float                 w_scale);
++            float                 w_scale,
++            struct ggml_tensor  * shared_out,
++            struct ggml_tensor  * shared_gate);
+ 
+     // A: m columns, n rows,
+     // B: p columns, n rows,
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 5c938eb..270e5cc 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2578,7 +2578,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             const int output_idx = i + match.node_count - 1;
+             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+                 ggml_cuda_op_moe_weighted_reduction(
+-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
++                    *cuda_ctx, match.experts, match.expert_scale, match.weights, nullptr, nullptr, match.dst);
+                 return match.node_count - 1;
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+index 7f566f9..0488f72 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+@@ -410,6 +410,18 @@ bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op) {
+             !ggml_is_contiguous(op) || ggml_get_op_params_i32(op, 0) != top || op->src[5] || op->src[6] || op->src[7]) {
+         return false;
+     }
++    // Optional shared-expert epilogue (gufo MoeEpilogue fusion): both null or both
++    // present, F32 and contiguous, shapes [n_embd, n_tokens] and [1, n_tokens].
++    if ((op->src[8] == nullptr) != (op->src[9] == nullptr)) {
++        return false;
++    }
++    if (op->src[8] != nullptr &&
++            (op->src[8]->type != GGML_TYPE_F32 || op->src[9]->type != GGML_TYPE_F32 ||
++             op->src[8]->ne[0] != op->ne[0] || op->src[8]->ne[1] != op->ne[1] || op->src[8]->ne[2] != 1 ||
++             op->src[9]->ne[0] != 1 || op->src[9]->ne[1] != op->ne[1] || op->src[9]->ne[2] != 1 ||
++             !ggml_is_contiguous(op->src[8]) || !ggml_is_contiguous(op->src[9]))) {
++        return false;
++    }
+     const auto matches = [op](int i, ggml_type type, int n0, int n1, int n2) {
+         const ggml_tensor * t = op->src[i];
+         return t && t->type == type && t->ne[0] == n0 && t->ne[1] == n1 && t->ne[2] == n2 && t->ne[3] == 1 &&
+@@ -574,6 +586,8 @@ void ggml_cuda_qwen4_w4a16_check(void * packed, const ggml_tensor * gate, const
+ 
+ void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed, void * i4r, bool i4r_down) {
+     GGML_ASSERT(ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[ctx.device].cc, dst));
++    const ggml_tensor * shared      = dst->src[8];
++    const ggml_tensor * shared_gate = dst->src[9];
+     const int tokens = dst->ne[1];
+     auto & pool = ctx.pool();
+     ggml_cuda_pool_alloc<float> logits_data(pool, size_t(tokens) * experts);
+@@ -601,17 +615,21 @@ void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * d
+         scale != 0.0f && scale != 1.0f ? &scale_op : nullptr, nullptr, args);
+ 
+     if (i4r) {
++        // The graph only attaches the shared expert when neither opt-in path is
++        // active; see build_layer_ffn.
++        GGML_ASSERT(shared == nullptr);
+         run_i4r(ctx, dst, i4r, i4r_down, ids_data.get(), weights_data.get());
+         return;
+     }
+     ggml_cuda_pool_alloc<float> down_data(pool, size_t(tokens) * top * hidden);
+     if (packed) {
++        GGML_ASSERT(shared == nullptr);
+         run_w4a16(ctx, dst, packed, ids_data.get(), weights_data.get(), down_data.get());
+         return;
+     }
+     ggml_cuda_mmq_qwen4_experts(ctx, dst->src[0], dst->src[2], dst->src[3], dst->src[4], ids_data.get(),
+         down_data.get(), top);
+     auto projected = qwen4_scratch(GGML_TYPE_F32, down_data.get(), dst->buffer, hidden, top, tokens);
+-    ggml_cuda_op_moe_weighted_reduction(ctx, &projected, nullptr, &weights, dst);
++    ggml_cuda_op_moe_weighted_reduction(ctx, &projected, nullptr, &weights, shared, shared_gate, dst);
+ }
+ #endif
+diff --git a/ggml/src/ggml-cuda/moe-i4r.cu b/ggml/src/ggml-cuda/moe-i4r.cu
+index 911bc8d..b706609 100644
+--- a/ggml/src/ggml-cuda/moe-i4r.cu
++++ b/ggml/src/ggml-cuda/moe-i4r.cu
+@@ -550,7 +550,7 @@ void ggml_cuda_qwen4_i4r_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         route_weights.nb[0] = route_weights.nb[1] = sizeof(float);
+         route_weights.nb[2] = Top * sizeof(float);
+         route_weights.nb[3] = tokens * route_weights.nb[2];
+-        ggml_cuda_op_moe_weighted_reduction(ctx, &projected, nullptr, &route_weights, dst);
++        ggml_cuda_op_moe_weighted_reduction(ctx, &projected, nullptr, &route_weights, nullptr, nullptr, dst);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 7f67635..26f7f3d 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -1,8 +1,15 @@
++// Adapted from gufo-org/gufo v0.40.0, MoeEpilogueKernel / MoeEpilogueVec4Kernel
++// (src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp), MIT,
++// Copyright (c) 2026 gufo contributors. See NOTICE at the repository root.
++// The optional `shared` / `shared_gate` arguments add the sigmoid-gated shared
++// expert in the same pass as the routed top-k reduction.
+ #include "moe-weighted-reduction.cuh"
+ 
+ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
+                                                   const float * __restrict__ expert_scale,
+                                                   const float * __restrict__ weights,
++                                                  const float * __restrict__ shared,
++                                                  const float * __restrict__ shared_gate,
+                                                   float * __restrict__ dst,
+                                                   const int64_t n_embd,
+                                                   const int     n_expert_used) {
+@@ -21,12 +28,20 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
+         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+         sum += (experts[row * n_embd + col] * scale) * weights[row];
+     }
++    // Adapted from gufo MoeEpilogueKernel (gufo-org/gufo v0.40.0, MIT): the
++    // sigmoid-gated shared expert is added here so the caller skips a separate
++    // mul + add over the [n_embd, n_tokens] tensor.
++    if (shared != nullptr) {
++        sum += (1.0f / (1.0f + expf(-shared_gate[token]))) * shared[token * n_embd + col];
++    }
+     dst[token * n_embd + col] = sum;
+ }
+ 
+ #if defined(GGML_USE_HIP)
+ static __global__ void moe_weighted_reduction_top8_f32(const float4 * __restrict__ experts,
+                                                        const float *  __restrict__ weights,
++                                                       const float4 * __restrict__ shared,
++                                                       const float *  __restrict__ shared_gate,
+                                                        float4 *       __restrict__ dst,
+                                                        const int64_t   vectors_per_row) {
+     constexpr int top_k = 8;
+@@ -55,6 +70,17 @@ static __global__ void moe_weighted_reduction_top8_f32(const float4 * __restrict
+         sum.z = fmaf(value.z, weight, sum.z);
+         sum.w = fmaf(value.w, weight, sum.w);
+     }
++    // Adapted from gufo MoeEpilogueVec4Kernel (gufo-org/gufo v0.40.0, MIT):
++    // out = routed_sum + sigmoid(gate) * shared_out, vectorized over four lanes,
++    // replacing the separate sigmoid + mul + add graph nodes.
++    if (shared != nullptr) {
++        const float g = 1.0f / (1.0f + expf(-shared_gate[token]));
++        const float4 sh = shared[token * vectors_per_row + col];
++        sum.x += g * sh.x;
++        sum.y += g * sh.y;
++        sum.z += g * sh.z;
++        sum.w += g * sh.w;
++    }
+     dst[token * vectors_per_row + col] = sum;
+ }
+ #endif
+@@ -62,6 +88,8 @@ static __global__ void moe_weighted_reduction_top8_f32(const float4 * __restrict
+ static void launch_moe_weighted_reduction(const float * experts,
+                                           const float * expert_scale,
+                                           const float * weights,
++                                          const float * shared,
++                                          const float * shared_gate,
+                                           float *       dst,
+                                           int64_t       n_embd,
+                                           int64_t       n_tokens,
+@@ -70,13 +98,15 @@ static void launch_moe_weighted_reduction(const float * experts,
+     constexpr int threads = 256;
+     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+     moe_weighted_reduction_f32
+-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
++        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, shared, shared_gate, dst, n_embd, n_expert_used);
+ }
+ 
+ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *         experts,
+                                          const ggml_tensor *         expert_scale,
+                                          const ggml_tensor *         weights,
++                                         const ggml_tensor *         shared,
++                                         const ggml_tensor *         shared_gate,
+                                          ggml_tensor *               dst) {
+     GGML_ASSERT(experts->type == GGML_TYPE_F32);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+@@ -91,6 +121,11 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     const int64_t n_expert_used = experts->ne[1];
+     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+     cudaStream_t  stream        = ctx.stream();
++    GGML_ASSERT((shared == nullptr) == (shared_gate == nullptr));
++    GGML_ASSERT(shared == nullptr || (shared->type == GGML_TYPE_F32 && shared_gate->type == GGML_TYPE_F32 &&
++                shared->ne[0] == n_embd && shared->ne[1] == n_tokens && shared_gate->ne[0] == 1 &&
++                shared_gate->ne[1] == n_tokens && ggml_is_contiguous(shared) &&
++                ggml_is_contiguous(shared_gate)));
+ 
+ #if defined(GGML_USE_HIP)
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+@@ -98,12 +133,16 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && n_expert_used == 8 && n_tokens >= 128 &&
+             expert_scale == nullptr && n_embd % vector_width == 0 &&
+             reinterpret_cast<uintptr_t>(experts->data) % alignof(float4) == 0 &&
+-            reinterpret_cast<uintptr_t>(dst->data) % alignof(float4) == 0) {
++            reinterpret_cast<uintptr_t>(dst->data) % alignof(float4) == 0 &&
++            (shared == nullptr || reinterpret_cast<uintptr_t>(shared->data) % alignof(float4) == 0)) {
+         constexpr int threads = 128;
+         const int64_t vectors_per_row = n_embd / vector_width;
+         const dim3 blocks(n_tokens, (vectors_per_row + threads - 1) / threads);
+         moe_weighted_reduction_top8_f32<<<blocks, threads, 0, stream>>>(
+-            (const float4 *) experts->data, (const float *) weights->data, (float4 *) dst->data, vectors_per_row);
++            (const float4 *) experts->data, (const float *) weights->data,
++            shared ? (const float4 *) shared->data : nullptr,
++            shared_gate ? (const float *) shared_gate->data : nullptr,
++            (float4 *) dst->data, vectors_per_row);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+@@ -112,6 +151,8 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     launch_moe_weighted_reduction((const float *) experts->data,
+                                   expert_scale ? (const float *) expert_scale->data : nullptr,
+                                   (const float *) weights->data,
++                                  shared ? (const float *) shared->data : nullptr,
++                                  shared_gate ? (const float *) shared_gate->data : nullptr,
+                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+index b72f947..92b595f 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+@@ -4,4 +4,6 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *         experts,
+                                          const ggml_tensor *         expert_scale,
+                                          const ggml_tensor *         weights,
++                                         const ggml_tensor *         shared,
++                                         const ggml_tensor *         shared_gate,
+                                          ggml_tensor *               dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 1e4ab30..4c268fc 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -3507,7 +3507,9 @@ struct ggml_tensor * ggml_moe_ffn_qwen4(
+         struct ggml_tensor  * down_b,
+         int32_t               top_k,
+         bool                  norm_w,
+-        float                 w_scale) {
++        float                 w_scale,
++        struct ggml_tensor  * shared_out,
++        struct ggml_tensor  * shared_gate) {
+     const int64_t n_embd = cur->ne[0];
+     const int64_t n_exp = gate_inp->ne[1];
+     const int64_t n_ff = up->ne[1];
+@@ -3524,6 +3526,12 @@ struct ggml_tensor * ggml_moe_ffn_qwen4(
+                           b->ne[0] == (i == 2 ? n_embd : n_ff) && b->ne[1] == n_exp));
+     }
+ 
++    GGML_ASSERT(!shared_out || (shared_out->type == GGML_TYPE_F32 && ggml_is_matrix(shared_out) &&
++                shared_out->ne[0] == n_embd && shared_out->ne[1] == cur->ne[1]));
++    GGML_ASSERT(!shared_gate || (shared_gate->type == GGML_TYPE_F32 && ggml_is_matrix(shared_gate) &&
++                shared_gate->ne[0] == 1 && shared_gate->ne[1] == cur->ne[1]));
++    GGML_ASSERT((shared_out == NULL) == (shared_gate == NULL));
++
+     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, cur->ne[1]);
+     result->op     = GGML_OP_MOE_FFN_QWEN4;
+     result->src[0] = cur;
+@@ -3534,6 +3542,8 @@ struct ggml_tensor * ggml_moe_ffn_qwen4(
+     result->src[5] = up_b;
+     result->src[6] = gate_b;
+     result->src[7] = down_b;
++    result->src[8] = shared_out;
++    result->src[9] = shared_gate;
+     ggml_set_op_params_i32(result, 0, top_k);
+     ggml_set_op_params_i32(result, 1, norm_w);
+     ggml_set_op_params_f32(result, 2, w_scale);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 258cae8..18d72b1 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -343,6 +343,9 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+     return std::make_unique<graph>(params);
+ }
+ 
++// Qwen4 fused MoE: the shared-expert epilogue is adapted from gufo-org/gufo v0.40.0
++// (MoeEpilogue* in src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp), MIT,
++// Copyright (c) 2026 gufo contributors. See NOTICE at the repository root.
+ // P5: HC normalized streams in bf16. Default on for gfx1151 builds; the pre/post fusions
+ // consume the bf16 tensor directly.
+ static bool hc_bf16_streams() {
+@@ -1284,7 +1287,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     }
+ 
+     const auto & layer = model.layers[il];
+-    ggml_tensor * moe_out = nullptr;
+     const char * env = std::getenv("LLAMA_MOE_FFN_QWEN4");
+     // The fused MoE op is also the host of the opt-in i4r int4 expert path. With a Q8 trunk
+     // the expert tensors are Q8_0, so only offer the fused op for them while i4r is enabled
+@@ -1294,6 +1296,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         const char * v = std::getenv("LLAMA_HIP_QWEN4_I4R");
+         return v && std::strcmp(v, "1") == 0;
+     }();
++    static const bool w4a16_opt_in = [] {
++        const char * v = std::getenv("LLAMA_MOE_FFN_QWEN4_W4A16");
++        return v && std::strcmp(v, "1") == 0;
++    }();
++    // Ported from gufo v0.40.0 (MIT): fold the sigmoid-gated shared expert into the
++    // routed-expert reduction (gufo MoeEpilogue / MoeEpilogueVec4Kernel). This removes the
++    // separate sigmoid + mul + add graph nodes and the traffic of the gated shared tensor.
++    // Default on for gfx1151; LLAMA_HIP_QWEN4_MOE_EPILOGUE=0 restores the old graph.
++    static const bool moe_epilogue = [] {
++        const char * v = std::getenv("LLAMA_HIP_QWEN4_MOE_EPILOGUE");
++        return !(v && v[0] == '0');
++    }();
++
++    // The shared expert is built before the routed experts so the fused reduction can
++    // consume it; the unfused graph keeps the same math (sigmoid, mul, add).
++    ggml_tensor * ffn_shexp   = nullptr;
++    ggml_tensor * shared_gate = nullptr;
++    if (model.layers[il].ffn_up_shexp != nullptr) {
++        ffn_shexp = build_ffn(cur,
++                model.layers[il].ffn_up_shexp, NULL,
++                model.layers[il].ffn_gate_shexp, NULL,
++                model.layers[il].ffn_down_shexp, NULL,
++                NULL,
++                LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_shexp, "ffn_shexp", il);
++
++        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
++        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        cb(shared_gate, "shared_expert_gate", il);
++    }
++
++    ggml_tensor * moe_out = nullptr;
++    bool shared_in_moe = false;
+     if ((!env || std::strcmp(env, "0") != 0) && cur->ne[1] >= 128 &&
+         cur->type == GGML_TYPE_F32 && cur->ne[0] == 2048 && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
+         n_expert == 256 && n_expert_used == hparams.n_expert_used(il) &&
+@@ -1324,12 +1359,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+             has_weight(layer.ffn_down_exps, GGML_TYPE_Q4_K, 512, 2048, 256) ||
+             has_weight(layer.ffn_down_exps, GGML_TYPE_Q6_K, 512, 2048, 256) ||
+             (i4r_opt_in && has_weight(layer.ffn_down_exps, GGML_TYPE_Q8_0, 512, 2048, 256));
++        const bool can_share = moe_epilogue && ffn_shexp != nullptr && !i4r_opt_in && !w4a16_opt_in &&
++            ffn_shexp->type == GGML_TYPE_F32 && shared_gate->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(ffn_shexp) && ggml_is_contiguous(shared_gate) &&
++            ffn_shexp->ne[0] == cur->ne[0] && ffn_shexp->ne[1] == cur->ne[1] &&
++            shared_gate->ne[0] == 1 && shared_gate->ne[1] == cur->ne[1];
+         if (has_weight(layer.ffn_gate_inp, GGML_TYPE_F32, 2048, 256, 1) && (gu_q4 || gu_q8) && down_ok) {
+             ggml_tensor * fused = ggml_moe_ffn_qwen4(ctx0, cur, layer.ffn_gate_inp, layer.ffn_up_exps,
+                     layer.ffn_gate_exps, layer.ffn_down_exps, nullptr, nullptr, nullptr,
+-                    n_expert_used, true, hparams.expert_weights_scale);
++                    n_expert_used, true, hparams.expert_weights_scale,
++                    can_share ? ffn_shexp : nullptr, can_share ? shared_gate : nullptr);
+             if (ggml_backend_dev_supports_op(dev, fused)) {
+                 moe_out = fused;
++                shared_in_moe = can_share && fused->src[8] != nullptr;
+             }
+         }
+     }
+@@ -1350,27 +1392,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     // shared experts, as in the Qwen3Next reference
+-    if (model.layers[il].ffn_up_shexp != nullptr) {
+-        ggml_tensor * ffn_shexp =
+-            build_ffn(cur,
+-                model.layers[il].ffn_up_shexp, NULL,
+-                model.layers[il].ffn_gate_shexp, NULL,
+-                model.layers[il].ffn_down_shexp, NULL,
+-                NULL,
+-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+-        cb(ffn_shexp, "ffn_shexp", il);
+-
+-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+-        cb(shared_gate, "shared_expert_gate", il);
+-
+-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
++    if (ffn_shexp != nullptr) {
++        if (shared_in_moe) {
++            // gufo MoeEpilogue: cur = routed_sum + sigmoid(gate) * shared, done in moe_out
++            cur = moe_out;
++        } else {
++            shared_gate = ggml_sigmoid(ctx0, shared_gate);
++            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+ 
+-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+-        cb(ffn_shexp, "ffn_shexp_gated", il);
++            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
++            cb(ffn_shexp, "ffn_shexp_gated", il);
+ 
+-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
++            cur = ggml_add(ctx0, moe_out, ffn_shexp);
++        }
+         cb(cur, "ffn_out", il);
+     } else {
+         cur = moe_out;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 35b31e3..6ea6abb 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6939,7 +6939,7 @@ struct test_moe_ffn_qwen4 : public test_case {
+         ggml_tensor * down = ggml_new_tensor_3d(ctx, down_type, n_ff, n_embd, n_expert);
+         ggml_set_name(input, "input");
+         ggml_set_name(router, "router");
+-        return ggml_moe_ffn_qwen4(ctx, input, router, up, gate, down, nullptr, nullptr, nullptr, top_k, true, 0.75f);
++        return ggml_moe_ffn_qwen4(ctx, input, router, up, gate, down, nullptr, nullptr, nullptr, top_k, true, 0.75f, nullptr, nullptr);
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-- 
+2.43.0
+

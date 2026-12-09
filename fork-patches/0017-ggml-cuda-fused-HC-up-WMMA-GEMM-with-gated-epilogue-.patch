@@ -1,0 +1,260 @@
+From cb0a41bc11c156a944c3f83ff40323678e29c96b Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 04:14:54 -0800
+Subject: [PATCH 17/42] ggml-cuda: fused HC-up WMMA GEMM with gated epilogue
+ (pp8192 +1.77%, PPL within noise)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu | 229 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 229 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index e0900f2..7e948e0 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -624,6 +624,218 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+ }
+ 
+ #if defined(GGML_USE_HIP)
++// P4: HC-up gate GEMM with the sigmoid/mix/mean epilogue fused in (gfx1151 only).
++// Replaces the qwen4_hc_bf16_gemm + qwen4_hc_pre_gated_bf16 pair with one K=256 WMMA
++// GEMM, so the M x 4d gate tensor never reaches DRAM. The 4-branch weight permutation
++// is folded into the LDS staging path, so the weight layout is unchanged (no repack).
++// Prototype and numbers: wmma-gemm-probe/ (1.7e-07 vs CPU double, 0.222-0.229 ms/call
++// vs 0.372-0.397 unfused at M=1024, d=2048). Any shape/policy miss falls back to the
++// hipBLAS pair. LLAMA_HIP_QWEN4_HC_UP_FUSED=0 disables it. The kernel itself is always
++// compiled (the mma builtin is guarded, so other archs still build) and the runtime
++// gfx1151 gate below decides whether it may launch: host-side code must not be hidden
++// behind __gfx1151__, which hipcc only defines for the device pass.
++namespace hc_up_wmma {
++
++constexpr int BM  = 128;
++constexpr int BP  = 128;
++constexpr int MW  = 4;
++constexpr int PW  = 2;
++constexpr int WM  = 2;
++constexpr int WP  = 4;
++constexpr int KST = 32;
++constexpr int NT  = 256;
++constexpr int LSA = KST + 8;
++constexpr int Q8  = KST / 8;
++constexpr int RPW = 32 / Q8;
++constexpr int AN  = BM * Q8 / NT;
++constexpr int BN  = BP * Q8 / NT;
++
++typedef uint32_t v4u __attribute__((ext_vector_type(4)));
++typedef float    v8f __attribute__((ext_vector_type(8)));
++typedef short    v16s __attribute__((ext_vector_type(16)));
++
++struct Op16 { v4u lo, hi; };
++
++// __syncthreads() also emits buffer_gl0_inv on gfx11, draining the read-only memory
++// pipeline every K step; only the lgkmcnt/vscnt drains are needed.
++__device__ __forceinline__ void lds_sync() {
++    __asm__ __volatile__("s_waitcnt lgkmcnt(0)\n\t"
++                         "s_waitcnt_vscnt null, 0x0\n\t"
++                         "s_barrier" ::: "memory");
++}
++
++// 16 halfs for this lane: 8 at byte `off`, then the other 8-half group of the 16-wide k
++// window at `off + dk` (NOT `off ^ 16`: the LDS row stride is 80 B, so bit 4 of the row
++// base is not a k-window bit).
++__device__ __forceinline__ Op16 ld_op16(const char * base, uint32_t off, int dk) {
++    Op16 o;
++    o.lo = *reinterpret_cast<const v4u *>(base + off);
++    o.hi = *reinterpret_cast<const v4u *>(base + (off + dk));
++    return o;
++}
++
++__device__ __forceinline__ v8f mma_bf16(v8f c, Op16 a, Op16 b) {
++#if defined(__gfx1151__)
++    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
++            __builtin_bit_cast(v16s, a), __builtin_bit_cast(v16s, b), c);
++#else
++    // unreachable: ggml_cuda_qwen4_dense_lt_device() gates the launch to gfx1151
++    return c;
++#endif
++}
++
++// Y[M][d] f32 = scale * sum_{b<4} Xmix[m][b*d+c] * sigmoid((X*W^T)[m][b*d+c]),
++// with W[N=4d][K=256], X[M][K], all row-major and contiguous.
++__global__ void __launch_bounds__(NT) qwen4_hc_up_gate_mix_kernel(
++        const nv_bfloat16 * __restrict__ X, const nv_bfloat16 * __restrict__ W,
++        const nv_bfloat16 * __restrict__ Xmix, float * __restrict__ Y,
++        int M, int d, float hc_scale) {
++    constexpr int K       = 256;
++    constexpr int ksteps  = K / KST;
++    const int N      = 4 * d;
++    const int num_n  = (N + BP - 1) / BP;
++
++    __shared__ nv_bfloat16 As[BM * LSA];
++    __shared__ nv_bfloat16 Bs[BP * LSA];
++
++    const int tid  = threadIdx.x, lane = tid & 31, w = tid >> 5;
++    const int bm   = blockIdx.x / num_n, bn = blockIdx.x % num_n;
++    const int m0   = bm * BM, n0 = bn * BP;
++    const int wm0  = (w / PW) * (WM * 16);
++    const int wp0  = (w % PW) * (WP * 16);
++    const int lrow = lane & 15;
++    const int lkh  = lane >> 4;
++    const int dk   = lkh ? -16 : 16;
++    const int hc_d = d;
++    const int n0c  = n0 >> 2;
++
++    const nv_bfloat16 * gA[AN];
++    const nv_bfloat16 * gB[BN];
++    uint32_t sA[AN], sB[BN];
++#pragma unroll
++    for (int j = 0; j < AN; ++j) {
++        const int idx = tid + j * NT;
++        const int q = idx % Q8, b = (idx / Q8) % RPW;
++        const int row = (idx / (Q8 * RPW)) * RPW + (b & 1) * 4 + (b >> 1);
++        gA[j] = X + (size_t) min(m0 + row, M - 1) * K + q * 8;
++        sA[j] = (row * LSA + q * 8) * 2;
++    }
++#pragma unroll
++    for (int j = 0; j < BN; ++j) {
++        const int idx = tid + j * NT;
++        const int q = idx % Q8, b = (idx / Q8) % RPW;
++        const int row = (idx / (Q8 * RPW)) * RPW + (b & 1) * 4 + (b >> 1);
++        // tile-local column `row` is (branch = (row>>4)&3, channel = n0c + (row>>6)*16 +
++        // (row&15)); reorder the W rows so the 4 branches of a channel land in the same
++        // lane of 4 consecutive fragments.
++        const int ch = min(n0c + (row >> 6) * 16 + (row & 15), hc_d - 1);
++        const int wrow = ((row >> 4) & 3) * hc_d + ch;
++        gB[j] = W + (size_t) wrow * K + q * 8;
++        sB[j] = (row * LSA + q * 8) * 2;
++    }
++
++    uint32_t aoff[WM], boff[WP];
++#pragma unroll
++    for (int i = 0; i < WM; ++i)
++        aoff[i] = ((wm0 + i * 16 + lrow) * LSA + 8 * lkh) * 2;
++#pragma unroll
++    for (int j = 0; j < WP; ++j)
++        boff[j] = ((wp0 + j * 16 + lrow) * LSA + 8 * lkh) * 2;
++
++    v8f acc[WM][WP];
++#pragma unroll
++    for (int i = 0; i < WM; ++i)
++#pragma unroll
++        for (int j = 0; j < WP; ++j)
++#pragma unroll
++            for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.f;
++
++    uint4 rA[AN], rB[BN];
++
++#define HCU_STAGE_LOAD(KS)                                                     \
++    _Pragma("unroll") for (int j = 0; j < AN; ++j)                             \
++        rA[j] = *reinterpret_cast<const uint4 *>(gA[j] + (KS) * KST);          \
++    _Pragma("unroll") for (int j = 0; j < BN; ++j)                             \
++        rB[j] = *reinterpret_cast<const uint4 *>(gB[j] + (KS) * KST);
++
++#define HCU_STAGE_STORE()                                                      \
++    _Pragma("unroll") for (int j = 0; j < AN; ++j)                             \
++        *reinterpret_cast<uint4 *>(reinterpret_cast<char *>(&As[0]) + sA[j]) = rA[j]; \
++    _Pragma("unroll") for (int j = 0; j < BN; ++j)                             \
++        *reinterpret_cast<uint4 *>(reinterpret_cast<char *>(&Bs[0]) + sB[j]) = rB[j];
++
++    // single LDS buffer: 2 CTAs/SIMD hides the operand latency better than the extra
++    // barrier of a double buffer at this small K (probe cfg 9).
++    HCU_STAGE_LOAD(0)
++    HCU_STAGE_STORE()
++    lds_sync();
++    for (int ks = 0; ks < ksteps; ++ks) {
++        HCU_STAGE_LOAD(min(ks + 1, ksteps - 1))
++        const char * Ab = reinterpret_cast<const char *>(&As[0]);
++        const char * Bb = reinterpret_cast<const char *>(&Bs[0]);
++#pragma unroll
++        for (int kh = 0; kh < KST / 16; ++kh) {
++            Op16 af[WM];
++#pragma unroll
++            for (int i = 0; i < WM; ++i)
++                af[i] = ld_op16(Ab, aoff[i] + kh * 32, dk);
++#pragma unroll
++            for (int j = 0; j < WP; ++j) {
++                const Op16 bf = ld_op16(Bb, boff[j] + kh * 32, dk);
++#pragma unroll
++                for (int i = 0; i < WM; ++i)
++                    acc[i][j] = mma_bf16(acc[i][j], af[i], bf);
++            }
++        }
++        lds_sync();
++        HCU_STAGE_STORE()
++        lds_sync();
++    }
++#undef HCU_STAGE_LOAD
++#undef HCU_STAGE_STORE
++
++    // C fragment: element e of fragment (i,j) is row 2*e + (lane>>4), column (lane & 15).
++    const int rh = lane >> 4, cl = lane & 15;
++    const int chan = n0c + (wp0 >> 6) * 16 + cl;
++    if (chan < d) {
++        const size_t stride = (size_t) 4 * d;
++        const nv_bfloat16 * xb = Xmix + chan;
++#pragma unroll
++        for (int i = 0; i < WM; ++i) {
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int p = m0 + wm0 + i * 16 + 2 * e + rh;
++                if (p < M) {
++                    const nv_bfloat16 * xp = xb + (size_t) p * stride;
++                    float s = 0.f;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        const float g  = acc[i][j][e];
++                        const float sg = 1.f / (1.f + expf(-g));
++                        s += ggml_cuda_cast<float>(xp[(size_t) j * hc_d]) * sg;
++                    }
++                    Y[(size_t) p * hc_d + chan] = hc_scale * s;
++                }
++            }
++        }
++    }
++}
++
++} // namespace hc_up_wmma
++
++static bool qwen4_hc_up_fused_launch(const void * x, const void * w, const void * xmix, void * y,
++        int64_t M, int64_t N, int64_t d, float scale, cudaStream_t stream) {
++    const int64_t nblk = ((M + hc_up_wmma::BM - 1) / hc_up_wmma::BM) *
++                         ((N + hc_up_wmma::BP - 1) / hc_up_wmma::BP);
++    if (nblk <= 0 || nblk > 0x7fffffffLL) {
++        return false;
++    }
++    hc_up_wmma::qwen4_hc_up_gate_mix_kernel<<<dim3((unsigned) nblk), hc_up_wmma::NT, 0, stream>>>(
++            (const nv_bfloat16 *) x, (const nv_bfloat16 *) w, (const nv_bfloat16 *) xmix,
++            (float *) y, (int) M, (int) d, scale);
++    return cudaGetLastError() == cudaSuccess;
++}
++
+ // Match the existing hipBLAS BF16 input/output contract, including FP32
+ // accumulation. The rounded output can be consumed directly by an HC kernel.
+ static void qwen4_hc_bf16_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+@@ -667,6 +879,23 @@ void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_
+     } else {
+         ggml_get_to_bf16_cuda(GGML_TYPE_F32)(input->data, activation.get(), ggml_nelements(input), ctx.stream());
+     }
++    // P4: one fused GEMM+epilogue instead of the hipBLAS gate GEMM + pre_gated pair.
++    // The key is narrow enough that this is the only in-tree call shape for now.
++    static const bool up_fused = dsv4_hc_env_enabled("LLAMA_HIP_QWEN4_HC_UP_FUSED");
++    if (up_fused && ggml_cuda_qwen4_dense_lt_device(ctx.device)) {
++        const ggml_tensor * w = up->src[0];
++        const int64_t k = w->ne[0], n = up->ne[0], m = up->ne[1], d = mix->ne[0];
++        if (k == 256 && n == 4 * d && d % 64 == 0 && m >= 128 && m <= 65535 &&
++                mix->ne[1] == m && w->type == GGML_TYPE_BF16 && mix->type == GGML_TYPE_F32 &&
++                mix->src[0]->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) &&
++                ggml_is_contiguous(mix) && ggml_is_contiguous(mix->src[0]) &&
++                (reinterpret_cast<uintptr_t>(mix->data) & 15) == 0) {
++            if (qwen4_hc_up_fused_launch(activation.get(), w->data, mix->src[0]->data, mix->data,
++                        m, n, d, ggml_get_op_params_f32(mix, 0), ctx.stream())) {
++                return;
++            }
++        }
++    }
+     qwen4_hc_bf16_gemm(ctx, up, activation.get(), gate.get());
+ 
+     const ggml_cuda_kernel_launch_params launch_params(dim3(2, mix->ne[1]), dim3(256), 0, ctx.stream());
+-- 
+2.43.0
+

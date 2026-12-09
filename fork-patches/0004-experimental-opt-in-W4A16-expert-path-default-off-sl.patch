@@ -1,0 +1,730 @@
+From c65770bb2d5820f8f0a950db0cc17b4c372a9211 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 20:46:44 -0800
+Subject: [PATCH 04/42] experimental opt-in W4A16 expert path (default off;
+ slower+less accurate, negative result documented)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  82 ++++-
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cu  | 494 ++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/moe-ffn-qwen4.cuh |   7 +-
+ src/llama-model.cpp                  |  35 ++
+ 4 files changed, 615 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 99e633b..7cd1e47 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,5 +1,6 @@
+ #include "moe-ffn-qwen4.cuh"
+ #include "ggml-cuda.h"
++#include "ggml-cpp.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
+@@ -1023,10 +1024,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+ 
+ // cuda buffer
+ 
++#ifdef GGML_USE_HIP
++struct ggml_cuda_qwen4_w4a16 {
++    const void * up;
++    const void * down;
++    ggml_backend_buffer_ptr packed;
++};
++#endif
++
+ struct ggml_backend_cuda_buffer_context {
+     int device;
+     void * dev_ptr = nullptr;
+     std::string name;
++#ifdef GGML_USE_HIP
++    std::unordered_map<const void *, ggml_cuda_qwen4_w4a16> qwen4_w4a16;
++#endif
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -1047,6 +1059,68 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
+     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
+ }
+ 
++#ifdef GGML_USE_HIP
++static void * ggml_backend_cuda_qwen4_w4a16_data(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, int device) {
++    if (!gate->buffer || !ggml_backend_buffer_is_cuda(gate->buffer)) {
++        return nullptr;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(gate->buffer->context);
++    if (ctx->device != device) {
++        return nullptr;
++    }
++    const auto it = ctx->qwen4_w4a16.find(gate->data);
++    if (it == ctx->qwen4_w4a16.end() || it->second.up != up->data || it->second.down != down->data) {
++        return nullptr;
++    }
++    return ggml_backend_buffer_get_base(it->second.packed.get());
++}
++
++static size_t ggml_backend_cuda_qwen4_w4a16_prepare(const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, bool check) {
++    if (!gate || !gate->buffer || !ggml_backend_buffer_is_cuda(gate->buffer)) {
++        return 0;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(gate->buffer->context);
++    if (ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
++        return 0;
++    }
++    const auto matches = [ctx](const ggml_tensor * t, ggml_type type, int k, int n) {
++        return t && t->type == type && t->ne[0] == k && t->ne[1] == n && t->ne[2] == 256 && t->ne[3] == 1 &&
++            t->data && !t->view_src && ggml_is_contiguous(t) && t->buffer && ggml_backend_buffer_is_cuda(t->buffer) &&
++            static_cast<const ggml_backend_cuda_buffer_context *>(t->buffer->context)->device == ctx->device;
++    };
++    if (!matches(gate, GGML_TYPE_Q4_K, 2048, 512) || !matches(up, GGML_TYPE_Q4_K, 2048, 512) ||
++            (!matches(down, GGML_TYPE_Q4_K, 512, 2048) && !matches(down, GGML_TYPE_Q6_K, 512, 2048))) {
++        return 0;
++    }
++    if (ctx->qwen4_w4a16.count(gate->data)) {
++        return 0;
++    }
++
++    const auto start = ggml_time_us();
++    const size_t bytes = ggml_cuda_qwen4_w4a16_bytes();
++    ggml_backend_buffer_ptr packed(ggml_backend_buft_alloc_buffer(gate->buffer->buft, bytes));
++    if (!packed) {
++        GGML_LOG_WARN("%s: %s: using the original expert projections\n", __func__, gate->name);
++        return 0;
++    }
++    ggml_cuda_set_device(ctx->device);
++    const auto stream = cudaStreamPerThread;
++    void * data = ggml_backend_buffer_get_base(packed.get());
++    ggml_cuda_qwen4_w4a16_repack(data, gate, up, down, stream);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    GGML_LOG_INFO("%s: %s: %.2f MiB, %.2f ms including allocation\n", __func__, gate->name,
++            bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
++    if (check) {
++        ggml_cuda_qwen4_w4a16_check(data, gate, up, down, stream);
++    }
++    ctx->qwen4_w4a16.emplace(gate->data, ggml_cuda_qwen4_w4a16{up->data, down->data, std::move(packed)});
++    return bytes;
++}
++#endif
++
+ static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     return ctx->dev_ptr;
+@@ -2781,7 +2855,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+             } break;
+ #ifdef GGML_USE_HIP
+         case GGML_OP_MOE_FFN_QWEN4:
+-            ggml_cuda_op_moe_ffn_qwen4(ctx, dst, ggml_cuda_mul_mat);
++            ggml_cuda_op_moe_ffn_qwen4(ctx, dst, ggml_cuda_mul_mat,
++                ggml_backend_cuda_qwen4_w4a16_data(dst->src[3], dst->src[2], dst->src[4], ctx.device));
+             break;
+ #endif
+         case GGML_OP_MUL_MAT_ID: {
+@@ -4864,6 +4939,11 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+ 
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++#ifdef GGML_USE_HIP
++    if (strcmp(name, "ggml_backend_qwen4_w4a16_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_w4a16_prepare;
++    }
++#endif
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+index cf81ed9..4326faa 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cu
+@@ -1,6 +1,9 @@
+ #include "moe-ffn-qwen4.cuh"
+ 
+ #ifdef GGML_USE_HIP
++#include "ggml-backend.h"
++
++#include <cmath>
+ #include "mmq.cuh"
+ #include "moe-weighted-reduction.cuh"
+ #include "topk-moe.cuh"
+@@ -14,6 +17,354 @@ constexpr int experts = 256;
+ constexpr int top = 8;
+ 
+ #ifdef GGML_USE_HIP
++constexpr int K = hidden;
++constexpr int N = width;
++constexpr int Experts = experts;
++constexpr int Top = top;
++constexpr int BK = 64;
++constexpr int WeightRowTile = 16;
++constexpr int Threads = 256;
++constexpr int PersistentBlocks = 120;
++constexpr size_t WeightGroups = size_t(Experts) * K * N / BK;
++using Half = _Float16;
++using Half16 = Half __attribute__((ext_vector_type(16)));
++using Float8 = float __attribute__((ext_vector_type(8)));
++
++struct Weights {
++    uint4 * packed;
++    Half * scale;
++};
++
++Weights weight_view(void * data, int index) {
++    auto * packed = static_cast<uint4 *>(data) + WeightGroups * 2 * index;
++    auto * scale = reinterpret_cast<Half *>(static_cast<uint4 *>(data) + WeightGroups * 2 * 3);
++    return {packed, scale + WeightGroups * index};
++}
++
++__device__ size_t physical_group(size_t row, int group, int groups_per_row) {
++    return ((row / WeightRowTile) * groups_per_row + group) * WeightRowTile + row % WeightRowTile;
++}
++
++__device__ __forceinline__ float original_value(const block_q4_K & b, int k) {
++    const int j = k / 32;
++    const auto * s = b.scales;
++    const int scale = j < 4 ? s[j] & 63 : (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4);
++    const int min = j < 4 ? s[j + 4] & 63 : (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
++    const int q = (b.qs[(j / 2) * 32 + k % 32] >> (4 * (j % 2))) & 15;
++    return (__low2float(b.dm) * scale) * q - __high2float(b.dm) * min;
++}
++
++__device__ __forceinline__ float original_value(const block_q6_K & b, int k) {
++    const int lo = b.ql[(k / 128) * 64 + k % 64] >> (4 * ((k % 128) / 64));
++    const int hi = b.qh[(k / 128) * 32 + k % 32] >> (2 * ((k % 128) / 32));
++    const int q = ((lo & 15) | ((hi & 3) << 4)) - 32;
++    return (__half2float(b.d) * b.scales[k / 16]) * q;
++}
++
++template<typename Block>
++__global__ void repack(const Block * source, Weights dest, int groups_per_row) {
++    constexpr int Lanes = 8;
++    const size_t thread = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++    const size_t physical = thread / Lanes;
++    const int lane = thread % Lanes;
++    const size_t tile = physical / WeightRowTile;
++    const size_t row = (tile / groups_per_row) * WeightRowTile + physical % WeightRowTile;
++    const int group = tile % groups_per_row;
++    const Block & b = source[(row * groups_per_row + group) / (QK_K / BK)];
++    const int base = (group % (QK_K / BK)) * BK + lane * 8;
++    float values[8];
++    float limit = 0.0f;
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const float v = original_value(b, base + i);
++        values[i] = v;
++        limit = fmaxf(limit, fmaxf(v / 7.0f, -v / 8.0f));
++    }
++    #pragma unroll
++    for (int step = Lanes / 2; step > 0; step /= 2) {
++        limit = fmaxf(limit, __shfl_xor(limit, step, Lanes));
++    }
++    const Half scale = Half(limit);
++    const float inverse = scale ? 1.0f / float(scale) : 0.0f;
++    uint32_t word = 0;
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int q = max(-8, min(7, int(roundf(values[i] * inverse))));
++        word |= uint32_t(q + 8) << (4 * i);
++    }
++    reinterpret_cast<uint32_t *>(dest.packed)[physical * Lanes + lane] = word;
++    if (lane == 0) dest.scale[physical] = scale;
++}
++
++__global__ void convert_input(const float * input, Half * output, int count) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < count) output[i] = Half(input[i]);
++}
++
++struct Tile {
++    int expert;
++    int begin;
++    int rows;
++};
++
++struct Routing {
++    const int* topk_ids;
++    int* count;
++    int* cursors;
++    int* sorted_token_ids;
++    int* inverse;
++    int* tile_count;
++    Tile* tiles;
++};
++
++__global__ void histogram(Routing routing, int routes) {
++    __shared__ int local[Experts];
++    local[threadIdx.x] = 0;
++    __syncthreads();
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < routes) {
++        const unsigned int expert = routing.topk_ids[(i / Top) * Experts + i % Top];
++        if (expert < Experts) atomicAdd(&local[expert], 1);
++    }
++    __syncthreads();
++    const int count = local[threadIdx.x];
++    if (count) atomicAdd(routing.count + threadIdx.x, count);
++}
++
++template<int BM>
++__global__ void scan_tiles(Routing routing) {
++    __shared__ int token_scan[Experts];
++    __shared__ int tile_scan[Experts];
++    const int e = threadIdx.x;
++    const int count = routing.count[e];
++    token_scan[e] = count;
++    tile_scan[e] = (count + BM - 1) / BM;
++    __syncthreads();
++    for (int gap = 1; gap < Experts; gap *= 2) {
++        const int token_delta = e >= gap ? token_scan[e - gap] : 0;
++        const int tile_delta = e >= gap ? tile_scan[e - gap] : 0;
++        __syncthreads();
++        token_scan[e] += token_delta;
++        tile_scan[e] += tile_delta;
++        __syncthreads();
++    }
++    const int begin = token_scan[e] - count;
++    const int tile_begin = tile_scan[e] - (count + BM - 1) / BM;
++    routing.cursors[e] = begin;
++    for (int row = 0; row < count; row += BM) {
++        routing.tiles[tile_begin + row / BM] = {e, begin + row, min(BM, count - row)};
++    }
++    if (e == Experts - 1) {
++        *routing.tile_count = tile_scan[e];
++    }
++}
++
++__global__ void scatter(Routing routing, int routes) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= routes) return;
++    const unsigned int expert = routing.topk_ids[(i / Top) * Experts + i % Top];
++    if (expert >= Experts) {
++        routing.inverse[i] = -1;
++        return;
++    }
++    const int slot = atomicAdd(routing.cursors + expert, 1);
++    routing.sorted_token_ids[slot] = i / Top;
++    routing.inverse[i] = slot;
++}
++
++__device__ __forceinline__ Float8 wmma(Half16 a, Half16 b, Float8 c) {
++#if defined(__gfx1151__)
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++#else
++    return c;
++#endif
++}
++
++template<int BM, int BN, bool GateUp>
++struct alignas(16) LdsBank {
++    // Eight-element chunks are XOR-swizzled by row to change their LDS bank mapping.
++    Half a[BM][BK];
++    uint4 packed[GateUp ? 2 : 1][BN][2];
++    Half scale[GateUp ? 2 : 1][BN];
++};
++
++template<int BM, int BN, int In, int Out, bool GateUp>
++__device__ __forceinline__ void load_bank(
++    LdsBank<BM, BN, GateUp>& bank, const Half* input, const int* sorted_token_ids,
++    Tile tile, int col, int k, Weights first, Weights second) {
++    const int thread = threadIdx.x;
++    constexpr int AChunks = BK / 8;
++    for (int i = thread; i < BM * AChunks; i += Threads) {
++        const int row = i / AChunks;
++        const int chunk = i % AChunks;
++        uint4 value{};
++        if (row < tile.rows) {
++            int source_row = tile.begin + row;
++            if constexpr (GateUp) source_row = sorted_token_ids[source_row];
++            const Half* source = input + size_t(source_row) * In + k + chunk * 8;
++            value = *reinterpret_cast<const uint4*>(source);
++        }
++        *reinterpret_cast<uint4*>(&bank.a[row][(chunk ^ (row & 7)) * 8]) = value;
++    }
++    if (thread < BN * 2) {
++        const int n = thread / 2;
++        const int chunk = thread % 2;
++        const size_t row = size_t(tile.expert) * Out + col + n;
++        const size_t group = physical_group(row, k / BK, In / BK);
++        bank.packed[0][n][chunk] = first.packed[2 * group + chunk];
++        if (!chunk) bank.scale[0][n] = first.scale[group];
++        if constexpr (GateUp) {
++            bank.packed[1][n][chunk] = second.packed[2 * group + chunk];
++            if (!chunk) bank.scale[1][n] = second.scale[group];
++        }
++    }
++}
++
++__device__ __forceinline__ Half16 dequant(uint4 packed, Half scale, int sub) {
++    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
++    Half16 result;
++    #pragma unroll
++    for (int i = 0; i < 16; ++i) {
++        result[i] = Half(float(int((words[2 * sub + i / 8] >> (4 * (i % 8))) & 15) - 8) * float(scale));
++    }
++    return result;
++}
++
++template<bool GateUp>
++__global__ __launch_bounds__(Threads)
++void project(Routing routing, const Half* input, Weights first, Weights second,
++             Half* intermediate, float* output, unsigned int* queue) {
++    constexpr int BM = 32;
++    constexpr int In = GateUp ? K : N;
++    constexpr int Out = GateUp ? N : K;
++    constexpr int BM_Waves = BM / 16;
++    // Fused gate/up splits the 128 output columns evenly between the two matrices.
++    constexpr int BN = GateUp ? 64 : 128;
++    constexpr int Banks = 2;
++    constexpr int WaveColumns = BN / (Threads / 32 / BM_Waves) / 16;
++    constexpr int Chunks = Out / BN;
++    static_assert(sizeof(LdsBank<BM, BN, GateUp>) * Banks + sizeof(unsigned int) <= 25 * 1024);
++    __shared__ LdsBank<BM, BN, GateUp> banks[Banks];
++    __shared__ unsigned int task;
++    const int wave = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int lane16 = lane % 16;
++    const int wave_row = (wave % BM_Waves) * 16;
++    const int wave_col = (wave / BM_Waves) * WaveColumns * 16;
++    const unsigned int total = *routing.tile_count * Chunks;
++
++    while (true) {
++        if (threadIdx.x == 0) task = atomicAdd(queue, 1);
++        __syncthreads();
++        const unsigned int item = task;
++        if (item >= total) break;
++        const Tile tile = routing.tiles[item / Chunks];
++        const int col = (item % Chunks) * BN;
++
++        Float8 accum[WaveColumns]{};
++        Float8 accum_up[WaveColumns]{};
++        load_bank<BM, BN, In, Out, GateUp>(
++            banks[0], input, routing.sorted_token_ids, tile, col, 0, first, second);
++        __syncthreads();
++        for (int k = 0; k < In; k += BK) {
++            const int bank_index = (k / BK) & 1;
++            const auto& bank = banks[bank_index];
++            if (k + BK < In) {
++                load_bank<BM, BN, In, Out, GateUp>(
++                    banks[bank_index ^ 1], input, routing.sorted_token_ids, tile, col,
++                    k + BK, first, second);
++            }
++            #pragma unroll
++            for (int sub = 0; sub < BK / 16; ++sub) {
++                Half16 a;
++                const int m = wave_row + lane16;
++                #pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    const int chunk = (2 * sub + i / 8) ^ (m & 7);
++                    a[i] = bank.a[m][chunk * 8 + i % 8];
++                }
++                #pragma unroll
++                for (int wn = 0; wn < WaveColumns; ++wn) {
++                    const int n = wave_col + wn * 16 + lane16;
++                    const Half16 b = dequant(bank.packed[0][n][sub / 2], bank.scale[0][n], sub % 2);
++                    accum[wn] = wmma(a, b, accum[wn]);
++                    if constexpr (GateUp) {
++                        const Half16 up = dequant(
++                            bank.packed[1][n][sub / 2], bank.scale[1][n], sub % 2);
++                        accum_up[wn] = wmma(a, up, accum_up[wn]);
++                    }
++                }
++            }
++            __syncthreads();
++        }
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int row = wave_row + 2 * i + lane / 16;
++            if (row < tile.rows) {
++                const int grouped = tile.begin + row;
++                #pragma unroll
++                for (int wn = 0; wn < WaveColumns; ++wn) {
++                    const int n = col + wave_col + wn * 16 + lane16;
++                    if constexpr (GateUp) {
++                        const float gate = accum[wn][i];
++                        intermediate[size_t(grouped) * N + n] =
++                            Half((gate / (1.0f + expf(-gate))) * accum_up[wn][i]);
++                    } else {
++                        output[size_t(grouped) * K + n] = accum[wn][i];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++}
++
++__global__ void reduce_grouped(const int * inverse, const float * weights, const float * grouped, float * out, int count) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= count) return;
++    const int token = i / K;
++    const int col = i % K;
++    float value = 0.0f;
++    for (int slot = 0; slot < Top; ++slot) {
++        const int route = token * Top + slot;
++        const int sorted = inverse[route];
++        if (sorted >= 0) value += weights[route] * grouped[size_t(sorted) * K + col];
++    }
++    out[i] = value;
++}
++
++void run_w4a16(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * packed, const int * ids,
++        const float * weights, float * down) {
++    constexpr int BM = 32;
++    const int elements = dst->ne[1] * K;
++    const int routes = dst->ne[1] * Top;
++    auto & pool = ctx.pool();
++    const auto stream = ctx.stream();
++    ggml_cuda_pool_alloc<Half> input(pool, elements);
++    ggml_cuda_pool_alloc<Half> intermediate(pool, size_t(routes) * N);
++    ggml_cuda_pool_alloc<int> route_data(pool, 2 * Experts + 2 * routes + 1);
++    ggml_cuda_pool_alloc<Tile> tiles(pool, Experts + (routes + BM - 1) / BM);
++    ggml_cuda_pool_alloc<unsigned int> queues(pool, 2);
++    int * memory = route_data.get();
++    const Routing routing = {
++        ids, memory, memory + Experts, memory + 2 * Experts,
++        memory + 2 * Experts + routes, memory + 2 * Experts + 2 * routes, tiles.get(),
++    };
++    CUDA_CHECK(cudaMemsetAsync(routing.count, 0, Experts * sizeof(int), stream));
++    CUDA_CHECK(cudaMemsetAsync(queues.get(), 0, 2 * sizeof(unsigned int), stream));
++    convert_input<<<(elements + Threads - 1) / Threads, Threads, 0, stream>>>(
++        static_cast<const float *>(dst->src[0]->data), input.get(), elements);
++    histogram<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
++    scan_tiles<BM><<<1, Experts, 0, stream>>>(routing);
++    scatter<<<(routes + Threads - 1) / Threads, Threads, 0, stream>>>(routing, routes);
++    project<true><<<PersistentBlocks, Threads, 0, stream>>>(
++        routing, input.get(), weight_view(packed, 0), weight_view(packed, 1), intermediate.get(), nullptr, queues.get());
++    project<false><<<PersistentBlocks, Threads, 0, stream>>>(
++        routing, intermediate.get(), weight_view(packed, 2), {}, nullptr, down, queues.get() + 1);
++    reduce_grouped<<<(elements + Threads - 1) / Threads, Threads, 0, stream>>>(
++        routing.inverse, weights, down, static_cast<float *>(dst->data), elements);
++}
++
+ ggml_tensor qwen4_scratch(ggml_type type, void * data, ggml_backend_buffer_t buffer, int n0, int n1, int n2 = 1) {
+     ggml_tensor t = {};
+     t.type = type;
+@@ -56,7 +407,144 @@ bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op) {
+ }
+ 
+ #ifdef GGML_USE_HIP
+-void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router) {
++size_t ggml_cuda_qwen4_w4a16_bytes() {
++    return 3 * WeightGroups * (BK / 2 + sizeof(Half));
++}
++
++void ggml_cuda_qwen4_w4a16_repack(void * packed, const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, cudaStream_t stream) {
++    constexpr int blocks = WeightGroups * 8 / Threads;
++    repack<<<blocks, Threads, 0, stream>>>(static_cast<const block_q4_K *>(gate->data), weight_view(packed, 0), K / BK);
++    repack<<<blocks, Threads, 0, stream>>>(static_cast<const block_q4_K *>(up->data), weight_view(packed, 1), K / BK);
++    if (down->type == GGML_TYPE_Q4_K) {
++        repack<<<blocks, Threads, 0, stream>>>(static_cast<const block_q4_K *>(down->data), weight_view(packed, 2), N / BK);
++    } else {
++        repack<<<blocks, Threads, 0, stream>>>(static_cast<const block_q6_K *>(down->data), weight_view(packed, 2), N / BK);
++    }
++}
++
++void ggml_cuda_qwen4_w4a16_check(void * packed, const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, cudaStream_t stream) {
++    constexpr int test_experts[] = {0, 127, 255};
++    constexpr int rows = 2;
++    constexpr int n_tiles = sizeof(test_experts) / sizeof(test_experts[0]);
++    constexpr int grouped = rows * n_tiles;
++    struct CheckData {
++        Tile tiles[n_tiles];
++        int tile_count;
++        int sorted_tokens[grouped];
++        int inverse[rows * Top];
++        float weights[rows * Top];
++        unsigned int queues[2];
++        alignas(16) Half input[rows * K];
++        alignas(16) Half mid[grouped * N];
++        float projected[grouped * K];
++        float output[rows * K];
++    };
++    auto host = std::make_unique<CheckData>();
++    host->tile_count = n_tiles;
++    std::fill_n(host->inverse, rows * Top, -1);
++    for (int e = 0; e < n_tiles; ++e) {
++        host->tiles[e] = {test_experts[e], e * rows, rows};
++        for (int row = 0; row < rows; ++row) {
++            host->sorted_tokens[e * rows + row] = row;
++            host->inverse[row * Top + e] = e * rows + row;
++            host->weights[row * Top + e] = float(e + 1) / 6.0f;
++        }
++    }
++    for (int i = 0; i < rows * K; ++i) {
++        host->input[i] = Half(float((i * 13 + i / 17) % 31 - 15) / 16.0f);
++    }
++
++    CheckData * device = nullptr;
++    if (hipMalloc(&device, sizeof(CheckData)) != hipSuccess) {
++        (void) hipGetLastError();
++        GGML_LOG_WARN("%s: could not allocate test scratch\n", __func__);
++        return;
++    }
++    CUDA_CHECK(cudaMemcpyAsync(device, host.get(), offsetof(CheckData, mid), cudaMemcpyHostToDevice, stream));
++    Routing routing = {};
++    routing.tile_count = &device->tile_count;
++    routing.tiles = device->tiles;
++    routing.sorted_token_ids = device->sorted_tokens;
++    project<true><<<PersistentBlocks, Threads, 0, stream>>>(
++        routing, device->input, weight_view(packed, 0), weight_view(packed, 1), device->mid, nullptr, device->queues);
++    project<false><<<PersistentBlocks, Threads, 0, stream>>>(
++        routing, device->mid, weight_view(packed, 2), {}, nullptr, device->projected, device->queues + 1);
++    reduce_grouped<<<rows * K / Threads, Threads, 0, stream>>>(
++        device->inverse, device->weights, device->projected, device->output, rows * K);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaMemcpyAsync(host->mid, device->mid, sizeof(host->mid), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaMemcpyAsync(host->output, device->output, sizeof(host->output), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(device));
++
++    struct Error {
++        float max_abs = 0;
++        float max_rel = 0;
++        int nonfinite = 0;
++
++        void compare(float actual, float reference) {
++            if (!std::isfinite(actual) || !std::isfinite(reference)) {
++                ++nonfinite;
++                return;
++            }
++            const float diff = std::abs(actual - reference);
++            max_abs = std::max(max_abs, diff);
++            max_rel = std::max(max_rel, diff / std::max(1e-6f, std::abs(reference)));
++        }
++    };
++    Error mid_error, output_error;
++    std::vector<float> g(K * N), u(K * N), d(K * N);
++    auto read_expert = [](const ggml_tensor * tensor, int expert, float * dest) {
++        const size_t row_bytes = tensor->nb[1];
++        const int k = tensor->ne[0];
++        std::vector<uint8_t> source(tensor->nb[2]);
++        ggml_backend_tensor_get(tensor, source.data(), expert * tensor->nb[2], source.size());
++        const auto dequantize = ggml_get_type_traits(tensor->type)->to_float;
++        for (int n = 0; n < tensor->ne[1]; ++n) {
++            dequantize(source.data() + n * row_bytes, dest + n * k, k);
++        }
++    };
++    float output[rows][K] = {};
++    for (int e = 0; e < n_tiles; ++e) {
++        read_expert(gate, test_experts[e], g.data());
++        read_expert(up, test_experts[e], u.data());
++        read_expert(down, test_experts[e], d.data());
++        for (int row = 0; row < rows; ++row) {
++            float mid[N];
++            for (int n = 0; n < N; ++n) {
++                float gate_sum = 0.0f, up_sum = 0.0f;
++                for (int k = 0; k < K; ++k) {
++                    const float input = host->input[row * K + k];
++                    gate_sum = std::fma(input, g[n * K + k], gate_sum);
++                    up_sum = std::fma(input, u[n * K + k], up_sum);
++                }
++                mid[n] = (gate_sum / (1.0f + std::exp(-gate_sum))) * up_sum;
++                mid_error.compare(host->mid[(e * rows + row) * N + n], mid[n]);
++            }
++            for (int k = 0; k < K; ++k) {
++                float sum = 0.0f;
++                for (int n = 0; n < N; ++n) {
++                    sum = std::fma(mid[n], d[k * N + n], sum);
++                }
++                output[row][k] += host->weights[row * Top + e] * sum;
++            }
++        }
++    }
++    for (int row = 0; row < rows; ++row) {
++        for (int k = 0; k < K; ++k) {
++            output_error.compare(host->output[row * K + k], output[row][k]);
++        }
++    }
++    GGML_LOG_INFO("%s: %s, experts 0/127/255, FP32 reference, relative floor 1e-6: "
++            "SwiGLU max abs %.6g max rel %.6g nonfinite %d; "
++            "reduced output max abs %.6g max rel %.6g nonfinite %d\n", __func__, gate->name,
++            mid_error.max_abs, mid_error.max_rel, mid_error.nonfinite,
++            output_error.max_abs, output_error.max_rel, output_error.nonfinite);
++}
++
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed) {
+     GGML_ASSERT(ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[ctx.device].cc, dst));
+     const int tokens = dst->ne[1];
+     auto & pool = ctx.pool();
+@@ -85,6 +573,10 @@ void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     ggml_cuda_op_topk_moe(ctx, &logits, &weights, &ids, ggml_get_op_params_i32(dst, 1) ? &clamp_op : nullptr,
+         scale != 0.0f && scale != 1.0f ? &scale_op : nullptr, nullptr, args);
+ 
++    if (packed) {
++        run_w4a16(ctx, dst, packed, ids_data.get(), weights_data.get(), down_data.get());
++        return;
++    }
+     ggml_cuda_mmq_qwen4_experts(ctx, dst->src[0], dst->src[2], dst->src[3], dst->src[4], ids_data.get(),
+         down_data.get(), top);
+     auto projected = qwen4_scratch(GGML_TYPE_F32, down_data.get(), dst->buffer, hidden, top, tokens);
+diff --git a/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+index b9cf48d..6bd2149 100644
+--- a/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
++++ b/ggml/src/ggml-cuda/moe-ffn-qwen4.cuh
+@@ -7,7 +7,12 @@ bool ggml_cuda_moe_ffn_qwen4_supported(int cc, const ggml_tensor * op);
+ #ifdef GGML_USE_HIP
+ using ggml_cuda_moe_router = bool (*)(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *);
+ 
+-void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router);
++void ggml_cuda_op_moe_ffn_qwen4(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_moe_router router, void * packed);
++size_t ggml_cuda_qwen4_w4a16_bytes();
++void ggml_cuda_qwen4_w4a16_repack(void * packed, const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, cudaStream_t stream);
++void ggml_cuda_qwen4_w4a16_check(void * packed, const ggml_tensor * gate, const ggml_tensor * up,
++        const ggml_tensor * down, cudaStream_t stream);
+ void ggml_cuda_quantize_qwen4_swiglu(const float * gate, const float * up, void * quant, ggml_type down_type,
+         int width, int width_padded, int routes, cudaStream_t stream);
+ #endif
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..d3bd1a5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2166,6 +2166,41 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    const char * w4a16 = std::getenv("LLAMA_MOE_FFN_QWEN4_W4A16");
++    const char * fused = std::getenv("LLAMA_MOE_FFN_QWEN4");
++    if (arch == LLM_ARCH_QWEN4EXP && w4a16 && std::strcmp(w4a16, "1") == 0 &&
++            (!fused || std::strcmp(fused, "0") != 0)) {
++        using prepare_fn = size_t (*)(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, bool);
++        const char * check = std::getenv("LLAMA_MOE_FFN_QWEN4_W4A16_CHECK");
++        bool check_pending = check && std::strcmp(check, "1") == 0;
++        size_t bytes = 0;
++        int count = 0;
++        const int64_t start = ggml_time_us();
++        for (const auto & layer : layers) {
++            const auto * gate = layer.ffn_gate_exps;
++            if (!gate || !gate->buffer || layer.ffn_gate_up_exps) {
++                continue;
++            }
++            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(gate->buffer));
++            const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            if (!reg) {
++                continue;
++            }
++            const auto prepare = reinterpret_cast<prepare_fn>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_w4a16_prepare"));
++            if (prepare) {
++                const size_t added = prepare(gate, layer.ffn_up_exps, layer.ffn_down_exps, check_pending);
++                if (added) {
++                    check_pending = false;
++                    bytes += added;
++                    ++count;
++                }
++            }
++        }
++        LLAMA_LOG_INFO("%s: Qwen4 W4A16 repacked %d layers, %.2f MiB in %.2f ms\n",
++                __func__, count, bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
++    }
++
+     return true;
+ }
+ 
+-- 
+2.43.0
+

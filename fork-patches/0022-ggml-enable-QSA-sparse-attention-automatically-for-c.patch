@@ -1,0 +1,47 @@
+From 1973544e870958a15fc132061f7e0dabddbe5a47 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 18:43:40 -0800
+Subject: [PATCH 22/42] ggml: enable QSA sparse attention automatically for
+ contexts >= 16K (32K prefill +9.2%, <=8K unchanged)
+
+---
+ src/llama-context.cpp   | 7 ++++---
+ src/models/qwen4exp.cpp | 2 +-
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0ffc048..a68db2a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -325,11 +325,12 @@ llama_context::llama_context(
+         }
+     }
+ 
+-    // Phase 2b: sparse FlashAttention over the QSA union, default off
+-    cparams.qsa_sparse = false;
++    // Phase 2b: sparse FlashAttention over the QSA union. Auto-on for long contexts;
++    // LLAMA_QWEN4_QSA_SPARSE=0 forces off, =1 forces on (graph gate still applies).
++    cparams.qsa_sparse = true;
+     if (hparams.indexer_top_k > 0) {
+         const char * env = getenv("LLAMA_QWEN4_QSA_SPARSE");
+-        cparams.qsa_sparse = env != nullptr && atoi(env) != 0;
++        cparams.qsa_sparse = env == nullptr || atoi(env) != 0;
+         if (cparams.qsa_sparse) {
+             LLAMA_LOG_INFO("%s: QSA sparse FlashAttention enabled (LLAMA_QWEN4_QSA_SPARSE)\n", __func__);
+         }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 18d72b1..bc62319 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -913,7 +913,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     // built. The op requires a single stream, f16 K/V and a tile-aligned ubatch; anything else keeps
+     // the dense path below.
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+-        inp_kpool->n_kv >= 8192 && n_tokens >= 4 && n_tokens % 4 == 0;
++        inp_kpool->n_kv >= 16384 && n_tokens >= 4 && n_tokens % 4 == 0;
+     if (qsa_sparse) {
+         ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
+                 inp_kpool->tail_idxs, 4, 0);
+-- 
+2.43.0
+

@@ -1,0 +1,466 @@
+From 2385f31f44fd9846463d8258cb9da0c4fc3d7013 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 00:42:38 -0800
+Subject: [PATCH 16/42] ggml-cuda: Qwen4 HC normalized streams in bf16 (pp8192
+ +3.57%, PPL within noise, quality 30/32=baseline)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu   | 105 +++++++++++++++++++++++---------
+ ggml/src/ggml-cuda/fusion.cu    |  54 ++++++++++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu |  41 ++++++++++++-
+ ggml/src/ggml.c                 |   3 +-
+ src/models/qwen4exp.cpp         |  17 ++++++
+ 5 files changed, 184 insertions(+), 36 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 85a42a5..e0900f2 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -119,9 +119,9 @@ static __global__ void dsv4_hc_comb_f32(
+     }
+ }
+ 
+-template <bool gated>
++template <bool gated, bool x_bf16>
+ static __global__ void dsv4_hc_pre_f32(
+-        const float * x,
++        const void * x_ptr,
+         const float * weights,
+         float * dst,
+         int64_t n_embd,
+@@ -151,7 +151,9 @@ static __global__ void dsv4_hc_pre_f32(
+ 
+     float sum = 0.0f;
+     for (int64_t ih = 0; ih < hc; ++ih) {
+-        const float xv = x[i0*sx0 + ih*sx1 + it*sx2];
++        const int64_t off = i0*sx0 + ih*sx1 + it*sx2;
++        const float xv = x_bf16 ? ggml_cuda_cast<float>(static_cast<const nv_bfloat16 *>(x_ptr)[off])
++                                : static_cast<const float *>(x_ptr)[off];
+         float wv;
+         if constexpr (gated) {
+             wv = 1.0f / (1.0f + expf(-weights[i0*sw0 + ih*sw1 + it*sw2]));
+@@ -245,8 +247,9 @@ struct alignas(8) qwen4_hc_bf16x4 {
+     nv_bfloat16 lane[4];
+ };
+ 
++template <bool x_bf16>
+ static __global__ void qwen4_hc_pre_gated_bf16(
+-        const float4 * __restrict__ x, const qwen4_hc_bf16x4 * __restrict__ gate,
++        const void * __restrict__ x_void, const qwen4_hc_bf16x4 * __restrict__ gate,
+         float4 * __restrict__ dst, float scale) {
+     constexpr int width = 2048 / 4;
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -255,7 +258,14 @@ static __global__ void qwen4_hc_pre_gated_bf16(
+     float4 sum = {};
+ #pragma unroll
+     for (int h = 0; h < DSV4_HC; ++h) {
+-        const float4 v = x[offset + h * width];
++        float4 v;
++        if constexpr (x_bf16) {
++            const auto xp = static_cast<const qwen4_hc_bf16x4 *>(x_void)[offset + h * width];
++            v = { ggml_cuda_cast<float>(xp.lane[0]), ggml_cuda_cast<float>(xp.lane[1]),
++                  ggml_cuda_cast<float>(xp.lane[2]), ggml_cuda_cast<float>(xp.lane[3]) };
++        } else {
++            v = static_cast<const float4 *>(x_void)[offset + h * width];
++        }
+         const auto packed = gate[offset + h * width];
+         const float4 g = {
+             ggml_cuda_cast<float>(packed.lane[0]), ggml_cuda_cast<float>(packed.lane[1]),
+@@ -299,7 +309,9 @@ static __global__ void qwen4_hc_post_stream_norm_f32(
+     const float total = block_reduce<block_reduce_method::SUM, width>(sum, partials);
+     const float inv = rsqrtf(total / 2048.0f + eps);
+     const float4 norm = {inv * s.x * g.x, inv * s.y * g.y, inv * s.z * g.z, inv * s.w * g.w};
+-    dst_norm[offset] = norm;
++    if (dst_norm) {
++        dst_norm[offset] = norm;
++    }
+     dst_bf16[offset] = {{
+         ggml_cuda_cast<nv_bfloat16>(norm.x), ggml_cuda_cast<nv_bfloat16>(norm.y),
+         ggml_cuda_cast<nv_bfloat16>(norm.z), ggml_cuda_cast<nv_bfloat16>(norm.w),
+@@ -310,11 +322,11 @@ static __global__ void qwen4_hc_post_stream_norm_f32(
+ // one float4 of a stream per thread. Both the combined residual (S) and the normalized output are
+ // written, so the 4 residual streams are read and written only once. The reduction reproduces
+ // rms_norm_f32<512, 1, true> exactly (same per-thread partial, same block_reduce, same rsqrtf).
+-template <bool gated>
++template <bool gated, bool norm_bf16>
+ static __global__ void dsv4_hc_post_norm_fused_f32(
+         const float * __restrict__ x, const float * __restrict__ residual,
+         const float * __restrict__ post, const float * __restrict__ gamma,
+-        float * __restrict__ dst_res, float * __restrict__ dst_norm,
++        float * __restrict__ dst_res, void * __restrict__ dst_norm_void,
+         int n_embd, int64_t post_stride, float eps, float gate_scale_in, float gate_scale_out) {
+     const int64_t n_embd4 = n_embd / 4;
+     const int64_t token   = blockIdx.x;
+@@ -371,7 +383,15 @@ static __global__ void dsv4_hc_post_norm_fused_f32(
+         o.y = scale * s[h].y * g.y;
+         o.z = scale * s[h].z * g.z;
+         o.w = scale * s[h].w * g.w;
+-        reinterpret_cast<float4 *>(dst_norm)[base + h * n_embd4] = o;
++        if constexpr (norm_bf16) {
++            const qwen4_hc_bf16x4 packed = {{
++                ggml_cuda_cast<nv_bfloat16>(o.x), ggml_cuda_cast<nv_bfloat16>(o.y),
++                ggml_cuda_cast<nv_bfloat16>(o.z), ggml_cuda_cast<nv_bfloat16>(o.w),
++            }};
++            reinterpret_cast<qwen4_hc_bf16x4 *>(dst_norm_void)[base + h * n_embd4] = packed;
++        } else {
++            reinterpret_cast<float4 *>(dst_norm_void)[base + h * n_embd4] = o;
++        }
+     }
+ }
+ #endif
+@@ -480,7 +500,7 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const ggml_tensor * x       = dst->src[0];
+     const ggml_tensor * weights = dst->src[1];
+ 
+-    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+ 
+@@ -496,8 +516,9 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+ 
+     const int block_size = 256;
++    const bool x_bf16 = x->type == GGML_TYPE_BF16;
+ #if defined(GGML_USE_HIP)
+-    if (gated && hc == DSV4_HC && n_tokens <= 65535 &&
++    if (!x_bf16 && gated && hc == DSV4_HC && n_tokens <= 65535 &&
+             ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst)) {
+         if (dsv4_hc_pre_vec_enabled() && n_embd % 2 == 0 &&
+                 dsv4_hc_aligned16(x->data) && dsv4_hc_aligned16(weights->data) && dsv4_hc_aligned16(dst->data)) {
+@@ -521,14 +542,21 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
+-    auto kernel = gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>;
+-    ggml_cuda_kernel_launch(kernel, launch_params,
+-            (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+-            n_embd, hc, n_tokens,
+-            nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
+-            nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+-            nbd0 / sizeof(float), nbd1 / sizeof(float),
+-            scale);
++    const size_t xel = x_bf16 ? sizeof(nv_bfloat16) : sizeof(float);
++    auto run = [&](auto kernel) {
++        ggml_cuda_kernel_launch(kernel, launch_params,
++                (const void *) x->data, (const float *) weights->data, (float *) dst->data,
++                n_embd, hc, n_tokens,
++                nbx0 / xel, nbx1 / xel, nbx2 / xel,
++                nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
++                nbd0 / sizeof(float), nbd1 / sizeof(float),
++                scale);
++    };
++    if (x_bf16) {
++        run(gated ? dsv4_hc_pre_f32<true, true> : dsv4_hc_pre_f32<false, true>);
++    } else {
++        run(gated ? dsv4_hc_pre_f32<true, false> : dsv4_hc_pre_f32<false, false>);
++    }
+ }
+ 
+ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+@@ -642,9 +670,15 @@ void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_
+     qwen4_hc_bf16_gemm(ctx, up, activation.get(), gate.get());
+ 
+     const ggml_cuda_kernel_launch_params launch_params(dim3(2, mix->ne[1]), dim3(256), 0, ctx.stream());
+-    ggml_cuda_kernel_launch(qwen4_hc_pre_gated_bf16, launch_params,
+-            (const float4 *) mix->src[0]->data, (const qwen4_hc_bf16x4 *) gate.get(),
+-            (float4 *) mix->data, ggml_get_op_params_f32(mix, 0));
++    if (mix->src[0]->type == GGML_TYPE_BF16) {
++        ggml_cuda_kernel_launch(qwen4_hc_pre_gated_bf16<true>, launch_params,
++                (const void *) mix->src[0]->data, (const qwen4_hc_bf16x4 *) gate.get(),
++                (float4 *) mix->data, ggml_get_op_params_f32(mix, 0));
++    } else {
++        ggml_cuda_kernel_launch(qwen4_hc_pre_gated_bf16<false>, launch_params,
++                (const void *) mix->src[0]->data, (const qwen4_hc_bf16x4 *) gate.get(),
++                (float4 *) mix->data, ggml_get_op_params_f32(mix, 0));
++    }
+ }
+ #endif
+ 
+@@ -664,7 +698,9 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+ 
+     GGML_ASSERT(x->type == GGML_TYPE_F32 && residual->type == GGML_TYPE_F32);
+     GGML_ASSERT(post->type == GGML_TYPE_F32 && gamma->type == GGML_TYPE_F32);
+-    GGML_ASSERT(post_dst->type == GGML_TYPE_F32 && norm_dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(post_dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(norm_dst->type == GGML_TYPE_F32 || norm_dst->type == GGML_TYPE_BF16);
++    const bool norm_bf16 = norm_dst->type == GGML_TYPE_BF16;
+ 
+     const int64_t n_embd      = x->ne[0];
+     const int64_t n_tokens    = x->ne[1];
+@@ -674,11 +710,14 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+         GGML_ASSERT(gated && n_embd == 2048 && n_tokens >= 128);
+         const ggml_cuda_kernel_launch_params launch_params(
+                 dim3(n_tokens, DSV4_HC), dim3(512), 0, ctx.stream());
+-        ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(), ggml_nelements(norm_dst));
++        ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(),
++                norm_bf16 ? (size_t) 1 : (size_t) ggml_nelements(norm_dst));
++        nv_bfloat16 * activation_data = norm_bf16 ? (nv_bfloat16 *) norm_dst->data : activation.get();
+         ggml_cuda_kernel_launch(qwen4_hc_post_stream_norm_f32, launch_params,
+                 (const float4 *) x->data, (const float4 *) residual->data, (const float *) post->data,
+-                (const float4 *) gamma->data, (float4 *) post_dst->data, (float4 *) norm_dst->data,
+-                (qwen4_hc_bf16x4 *) activation.get(), post_stride, eps, gate_in, gate_out);
++                (const float4 *) gamma->data, (float4 *) post_dst->data,
++                norm_bf16 ? nullptr : (float4 *) norm_dst->data,
++                (qwen4_hc_bf16x4 *) activation_data, post_stride, eps, gate_in, gate_out);
+ 
+         // The narrow-N HC down projection is a shape where hipBLASLt beats the rocBLAS
+         // default on gfx1151, and its f32 output removes the bf16 -> f32 convert. Any
+@@ -686,13 +725,13 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+         static const bool down_lt = dsv4_hc_env_enabled("LLAMA_HIP_QWEN4_HC_DOWN_LT");
+         const ggml_tensor * down_w = down->src[0];
+         if (down_lt && down_w->type == GGML_TYPE_BF16 && down->type == GGML_TYPE_F32 &&
+-                ggml_cuda_qwen4_dense_lt_gemm(ctx.device, down_w->data, activation.get(), down->data,
++                ggml_cuda_qwen4_dense_lt_gemm(ctx.device, down_w->data, activation_data, down->data,
+                     down->ne[0], down_w->ne[0], down->ne[1], /*out_f32 =*/ true, ctx.stream())) {
+             return;
+         }
+ 
+         ggml_cuda_pool_alloc<nv_bfloat16> result(ctx.pool(), ggml_nelements(down));
+-        qwen4_hc_bf16_gemm(ctx, down, activation.get(), result.get());
++        qwen4_hc_bf16_gemm(ctx, down, activation_data, result.get());
+         ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(result.get(), (float *) down->data, ggml_nelements(down), ctx.stream());
+         return;
+     }
+@@ -700,7 +739,15 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+     const dim3 block_dims(512, 1, 1);
+     const dim3 grid_dims(n_tokens, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 32 * sizeof(float), ctx.stream());
+-    auto kernel = gated ? dsv4_hc_post_norm_fused_f32<true> : dsv4_hc_post_norm_fused_f32<false>;
++    if (norm_bf16) {
++        auto kernel = gated ? dsv4_hc_post_norm_fused_f32<true, true> : dsv4_hc_post_norm_fused_f32<false, true>;
++        ggml_cuda_kernel_launch(kernel, launch_params,
++                (const float *) x->data, (const float *) residual->data, (const float *) post->data,
++                (const float *) gamma->data, (float *) post_dst->data, (nv_bfloat16 *) norm_dst->data,
++                (int) n_embd, post_stride, eps, gate_in, gate_out);
++        return;
++    }
++    auto kernel = gated ? dsv4_hc_post_norm_fused_f32<true, false> : dsv4_hc_post_norm_fused_f32<false, false>;
+     ggml_cuda_kernel_launch(kernel, launch_params,
+             (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+             (const float *) gamma->data, (float *) post_dst->data, (float *) norm_dst->data,
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 69fcf4c..5c938eb 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -857,7 +857,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
+                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
+ 
+-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
++                // a GGML_OP_CPY node references its own result through src[1]; that is not an input
++                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias || src == cgraph->nodes[j]) {
+                     continue;
+                 }
+ 
+@@ -1055,7 +1056,7 @@ static bool ggml_cuda_match_hc_post_gate_head(const ggml_cgraph * cgraph, int i)
+ 
+ // identity combine + the grouped RMSNorm * gamma of the next mixer, all in one kernel: S = x*w_h + residual_h,
+ // then xn = rms_norm(S)*gamma. The general (non fusionable) path stays untouched.
+-static bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, int i) {
++static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i) {
+     if (!ggml_cuda_hc_post_norm_fused_enabled()) {
+         return false;
+     }
+@@ -1112,6 +1113,15 @@ static bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, int i) {
+         return false;
+     }
+ 
++    return true;
++}
++
++// identity combine + grouped RMSNorm * gamma, with the normalized stream kept in f32
++static bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_match_hc_post_norm_head(cgraph, i)) {
++        return false;
++    }
++
+     const int           nodes_idx[5] = { i, i + 1, i + 2, i + 3, i + 4 };
+     static const ggml_op ops[5]      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+     const int           outs[2]      = { i + 2, i + 4 };
+@@ -2248,6 +2258,26 @@ static bool ggml_cuda_qwen4_hc_bf16_projection(
+         !ggml_cuda_should_use_mmf(weight->type, info.cc, info.warp_size, weight->ne, weight->nb, mm->ne[1], false);
+ }
+ 
++// P5: the post+norm fusion can additionally absorb the bf16 cast of the normalized streams.
++static bool ggml_cuda_match_hc_post_norm_cast(const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_match_hc_post_norm_head(cgraph, i)) {
++        return false;
++    }
++    if (i + 5 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * mul  = cgraph->nodes[i + 4];
++    const ggml_tensor * cast = cgraph->nodes[i + 5];
++    if (cast->op != GGML_OP_CPY || cast->src[0] != mul || cast->type != GGML_TYPE_BF16) {
++        return false;
++    }
++    const int           nodes_idx[6] = { i, i + 1, i + 2, i + 3, i + 4, i + 5 };
++    static const ggml_op ops[6]      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST,
++                                         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_CPY };
++    const int           outs[2]      = { i + 2, i + 5 };
++    return ggml_can_fuse_subgraph_ext(cgraph, nodes_idx, 6, ops, outs, 2);
++}
++
+ static bool ggml_cuda_match_qwen4_hc_gate_mix(const ggml_cgraph * cgraph, int i, int device) {
+     static const bool enabled = []() {
+         const char * env = getenv("LLAMA_HIP_QWEN4_HC_PRE_BF16");
+@@ -2262,7 +2292,8 @@ static bool ggml_cuda_match_qwen4_hc_gate_mix(const ggml_cgraph * cgraph, int i,
+     const ggml_tensor * mix = cgraph->nodes[i + 2];
+     const ggml_tensor * x = mix->src[0];
+     return ggml_get_op_params_i32(mix, 1) != 0 && mix->type == GGML_TYPE_F32 &&
+-        x->type == GGML_TYPE_F32 && x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 &&
++        (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) &&
++        x->ne[0] == 2048 && x->ne[1] == 4 && x->ne[3] == 1 &&
+         ggml_is_contiguous(x) && ggml_is_contiguous(mix) &&
+         ggml_cuda_qwen4_hc_bf16_projection(cgraph->nodes[i], device, 256, 8192);
+ }
+@@ -3028,6 +3059,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     }
+ 
+ #if defined(GGML_USE_HIP)
++    if (ggml_cuda_match_hc_post_norm_cast(cgraph, i)) {
++        const int out_nodes[] = { i + 2, i + 5 };
++        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, out_nodes, 2)) {
++            const ggml_tensor * norm = cgraph->nodes[i + 3];
++            float eps = 0.0f;
++            memcpy(&eps, norm->op_params, sizeof(float));
++            // The bf16 normalized stream is written directly by the kernel; the HC down
++            // projection is a separate node that the dense dispatch routes through hipBLASLt.
++            ggml_cuda_op_dsv4_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 5],
++                    cgraph->nodes[i + 4]->src[1], eps, nullptr, cgraph->nodes[i + 1]);
++            return 5;
++        }
++    }
+     if (ggml_cuda_match_hc_post_norm(cgraph, i)) {
+         const int out_nodes[] = { i + 2, i + 4 };
+         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 2)) {
+@@ -3105,7 +3149,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+     }
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+ #if defined(GGML_USE_HIP)
+-        if (ggml_cuda_match_hc_post_norm(cgraph, i)) {
++        if (ggml_cuda_match_hc_post_norm_cast(cgraph, i)) {
++            add_alloc_deps(i, i + 5);
++        } else if (ggml_cuda_match_hc_post_norm(cgraph, i)) {
+             add_alloc_deps(i, i + 4);
+         } else if (ggml_cuda_match_hc_post_gate(cgraph, i)) {
+             add_alloc_deps(i, i + 2);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 49f101f..cc32fee 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1349,6 +1349,38 @@ static bool ggml_cuda_qwen4_dense_shadow_gemm(ggml_backend_cuda_context & ctx, c
+ #endif
+ }
+ 
++// P5: with the HC normalized streams in bf16 the HC down projection is a bf16 x bf16 MUL_MAT.
++// Route it through the same cached hipBLASLt path (f32 output) that the fused post+norm used.
++static bool ggml_cuda_qwen4_hc_down_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++        const ggml_tensor * src1, ggml_tensor * dst) {
++#ifdef GGML_USE_HIP
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_DOWN_LT");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled || !ggml_cuda_qwen4_dense_lt_enabled() || !ggml_cuda_qwen4_dense_lt_device(ctx.device)) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_BF16 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[0] != 8192 || src0->ne[1] != 260 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
++            src1->ne[0] != 8192 || src1->ne[1] < 128 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
++            dst->ne[0] != 260 || dst->ne[1] != src1->ne[1] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++            !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || ggml_get_src_scale(dst, 0)) {
++        return false;
++    }
++    if (std::string(src0->name).find(".hc_") == std::string::npos) {
++        return false;
++    }
++    return ggml_cuda_qwen4_dense_lt_gemm(ctx.device, src0->data, src1->data, dst->data,
++            260, 8192, src1->ne[1], /*out_f32 =*/ true, ctx.stream());
++#else
++    GGML_UNUSED_VARS(ctx, src0, src1, dst);
++    return false;
++#endif
++}
++
+ // True when the tensor is a plain weights tensor resident on this device.
+ bool ggml_backend_cuda_qwen4_weights_tensor(const ggml_tensor * t, int device) {
+     if (!t || !t->data || t->view_src || !t->buffer || !t->buffer->context) {
+@@ -2644,6 +2676,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return false;
+     }
+ 
++    if (ggml_cuda_qwen4_hc_down_gemm(ctx, src0, src1, dst)) {
++        return false;
++    }
++
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+     }
+@@ -5104,8 +5140,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_DSV4_HC_PRE:
+-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+-                op->type == GGML_TYPE_F32;
++            // P5: the normalized HC streams (src[0]) can be bf16
++            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
++                op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_DSV4_HC_POST:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index f0eebcc..13e2407 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6786,7 +6786,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
+         struct ggml_tensor  * weights,
+         float                 scale,
+         bool                  gated) {
+-    GGML_ASSERT(x->type == GGML_TYPE_F32);
++    // P5: the normalized HC streams can be bf16 (LLAMA_HIP_QWEN4_HC_BF16_STREAMS)
++    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+     GGML_ASSERT(weights->type == GGML_TYPE_F32);
+ 
+     const int64_t n_embd   = x->ne[0];
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 35b96f3..b308b6a 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -343,6 +343,16 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+     return std::make_unique<graph>(params);
+ }
+ 
++// P5: HC normalized streams in bf16. Default on for gfx1151 builds; the pre/post fusions
++// consume the bf16 tensor directly.
++static bool hc_bf16_streams() {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_BF16_STREAMS");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
+ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+     const int64_t n_embd = x->ne[0];
+@@ -375,6 +385,13 @@ llama_model_qwen4exp::graph::build_hc_mix(
+     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
+     // the converter folded each gamma to (1 + w)
+     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
++    // P5: keep the normalized HC streams in bf16 (LLAMA_HIP_QWEN4_HC_BF16_STREAMS). The fused
++    // post+norm kernel absorbs the cast, so the f32 tensor never reaches DRAM: the post-norm write,
++    // the gated-mix read and the HC down-projection input all move half the bytes. The head mixer
++    // (il < 0) keeps the f32 path because it multiplies the streams with a sigmoid elementwise.
++    if (hc_bf16_streams() && il >= 0 && cparams.fused_dsv4_hc_pre) {
++        xn = ggml_cast(ctx0, xn, GGML_TYPE_BF16);
++    }
+     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+     cb(xn, "hc_norm", il);
+ 
+-- 
+2.43.0
+

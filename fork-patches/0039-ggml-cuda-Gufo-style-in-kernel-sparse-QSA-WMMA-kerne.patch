@@ -1,0 +1,1727 @@
+From 86d2d60c0d1b67cbb722f346b0730a3e2c374158 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 19:09:52 -0800
+Subject: [PATCH 39/42] ggml-cuda: Gufo-style in-kernel sparse QSA WMMA kernel
+ (16K +7.6%, 32K +10.9%, 64K +13.2%; attenuation -15.7%->-5.5%)
+
+---
+ NOTICE                          |   3 +
+ ggml/include/ggml.h             |  34 ++
+ ggml/src/ggml-cpu/ops.cpp       | 151 ++++++
+ ggml/src/ggml-cuda/fattn-qsa.cu | 783 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu |  17 +
+ ggml/src/ggml-cuda/qsa-union.cu |  43 ++
+ ggml/src/ggml.c                 |  65 +++
+ src/llama-memory-hybrid-idx.cpp |  33 ++
+ src/llama-memory-hybrid-idx.h   |  10 +-
+ src/models/models.h             |  10 +-
+ src/models/qwen4exp.cpp         |  75 ++-
+ tests/test-qsa-fa.cpp           | 137 +++++-
+ 12 files changed, 1340 insertions(+), 21 deletions(-)
+
+diff --git a/NOTICE b/NOTICE
+index a4a25c8..808feb0 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -9,6 +9,9 @@ MoeEpilogueKernel / MoeEpilogueVec4Kernel
+ 
+   - ggml/src/ggml-cuda/moe-weighted-reduction.cu
+   - ggml/src/models/qwen4exp.cpp (build_layer_ffn)
++  - ggml/src/ggml-cuda/fattn-qsa.cu (WmmaCausalAttentionKernel: in-LDS union of
++    the per-query block selection, 4 queries x 8 GQA heads = 32 WMMA rows, direct
++    KV addressing, two-level software pipeline and fused sigmoid gate epilogue)
+   - ggml/src/ggml-cuda/moe-lds.cu (RoutedPairF16Kernel / RoutedDownF16Kernel
+     schedule and the in-register Q4_K/Q6_K decode)
+   - ggml/src/ggml-cuda/qwen4-attn-proj.cu (DenseF16GEMMKernel<256,128,1,8,1,4,
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 7fa30d0..d257f28 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2406,6 +2406,29 @@ extern "C" {
+             struct ggml_tensor  * pools,
+             float                 scale);
+ 
++    // Gufo-style sparse QSA: the selection arrives as a per-query bitmask of
++    // kpool-block ids instead of a union list, and the kernel unions the blocks
++    // of a 4-query tile in LDS and reads the KV cache directly. Blocks at or past
++    // the query's own incomplete tail block are always visible.
++    //
++    // q:        [n_embd_k, n_tokens, n_head,    1] f32 (the permuted layout above)
++    // k, v:     [n_embd_k, n_kv,     n_head_kv, 1] f16, one contiguous KV stream
++    // mask:     [mask_words, n_tokens] u32, bit b of row t = block b selected by t,
++    //           mask_words >= ceil(n_kv_live/128), n_kv_live = start_pos + n_tokens
++    // gate:     [n_embd_v*n_head, n_tokens] f32, optional sigmoid output gate
++    //
++    // start_pos is the position of the first query; it must be the KV cell index of
++    // that query (single sequence, unfragmented cache). res: like ggml_flash_attn_ext.
++    GGML_API struct ggml_tensor * ggml_flash_attn_ext_qsa_bits(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * mask,
++            struct ggml_tensor  * gate,
++            float                 scale,
++            int32_t               start_pos);
++
+     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
+             const struct ggml_tensor * a);
+ 
+@@ -2749,6 +2772,17 @@ extern "C" {
+             int64_t               tile_q,
+             int64_t               u_max);
+ 
++    // QSA per-token block bitmask: bit p of row t is set when pool/base block p is
++    // one of the live picks of token t (top_k entries < 0 or past n_kv_live/4 are
++    // skipped). Block ids equal pool ids for a single unfragmented sequence.
++    //
++    // top_k: [n_top, n_tokens] i32, res: [ceil(n_kv_live/128), n_tokens] i32.
++    GGML_API struct ggml_tensor * ggml_qsa_mask(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * top_k,
++            int32_t               start_pos,
++            int32_t               n_kv_live);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 4a16fe0..6e5b0db 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11962,6 +11962,133 @@ void ggml_compute_forward_top_k_mask(
+ }
+ 
+ 
++// ggml_compute_forward_flash_attn_ext_qsa, mode 1: per-query block bitmask.
++// Reference for the CUDA WMMA kernel: the selected kpool blocks plus the query's
++// own incomplete tail block are attended, causally clipped at the query position.
++static void ggml_compute_forward_flash_attn_ext_qsa_bits_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    const ggml_tensor * g = dst->src[4];
++
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++    GGML_ASSERT(m->type == GGML_TYPE_I32);
++    GGML_ASSERT(q->ne[3] == 1);
++
++    const int64_t DKQ  = q->ne[0];
++    const int64_t T    = q->ne[1];
++    const int64_t H    = q->ne[2];
++    const int64_t Hkv  = k->ne[2];
++    const int64_t n_kv = k->ne[1];
++    const int64_t mask_words = m->ne[0];
++
++    const int64_t start_pos = ggml_get_op_params_i32(dst, 2);
++    GGML_ASSERT(ggml_get_op_params_i32(dst, 1) == n_kv);
++    GGML_ASSERT(H % Hkv == 0);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(float));
++
++    auto load = [](const ggml_tensor * t, const char * p) -> float {
++        return ggml_fp16_to_fp32(*(const ggml_fp16_t *) p);
++    };
++
++    std::vector<int32_t> cells;
++    std::vector<float>   qv(DKQ);
++    std::vector<float>   acc(DKQ);
++
++    const int64_t gqa = H / Hkv;
++
++    for (int64_t i = ith; i < T; i += nth) {
++        const int64_t abs = start_pos + i;
++        const int64_t tail_start = ((abs + 1)/4)*4;
++
++        cells.clear();
++        for (int64_t w = 0; w < mask_words; ++w) {
++            uint32_t bits = ((const uint32_t *) m->data)[i*mask_words + w];
++            while (bits) {
++                const int bit = __builtin_ctz(bits);
++                bits &= bits - 1;
++                const int64_t b = w*32 + bit;
++                for (int64_t r = 0; r < 4; ++r) {
++                    const int64_t c = b*4 + r;
++                    if (c < n_kv && c <= abs) {
++                        cells.push_back((int32_t) c);
++                    }
++                }
++            }
++        }
++        for (int64_t c = tail_start; c <= abs && c < n_kv; ++c) {
++            cells.push_back((int32_t) c);
++        }
++
++        for (int64_t h = 0; h < H; ++h) {
++            const int64_t hk = h / gqa;
++            const char * qrow = (const char *) q->data + i*q->nb[1] + h*q->nb[2];
++
++            for (int64_t d = 0; d < DKQ; ++d) {
++                qv[d] = *(const float *) (qrow + d*q->nb[0]);
++            }
++
++            float mx = -INFINITY;
++            for (const int32_t c : cells) {
++                const char * krow = (const char *) k->data + c*k->nb[1] + hk*k->nb[2];
++                float s = 0.0f;
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    s += qv[d]*load(k, krow + d*k->nb[0]);
++                }
++                s *= scale;
++                mx = s > mx ? s : mx;
++            }
++
++            char * orow = (char *) dst->data + h*dst->nb[1] + i*dst->nb[2];
++
++            if (!(mx > -INFINITY)) {
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    *(float *) (orow + d*dst->nb[0]) = 0.0f;
++                }
++                continue;
++            }
++
++            for (int64_t d = 0; d < DKQ; ++d) {
++                acc[d] = 0.0f;
++            }
++            float sum = 0.0f;
++            for (const int32_t c : cells) {
++                const char * krow = (const char *) k->data + c*k->nb[1] + hk*k->nb[2];
++                float s = 0.0f;
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    s += qv[d]*load(k, krow + d*k->nb[0]);
++                }
++                s = expf(s*scale - mx);
++                sum += s;
++
++                const char * vrow = (const char *) v->data + c*v->nb[1] + hk*v->nb[2];
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    acc[d] += s*load(v, vrow + d*v->nb[0]);
++                }
++            }
++
++            const float inv = sum > 0.0f ? 1.0f/sum : 0.0f;
++            for (int64_t d = 0; d < DKQ; ++d) {
++                float val = acc[d]*inv;
++                if (g != nullptr) {
++                    const float gv = *(const float *) ((const char *) g->data + i*g->nb[1] + (h*DKQ + d)*g->nb[0]);
++                    val *= 1.0f/(1.0f + expf(-gv));
++                }
++                *(float *) (orow + d*dst->nb[0]) = val;
++            }
++        }
++    }
++}
++
+ // ggml_compute_forward_flash_attn_ext_qsa
+ 
+ static void ggml_compute_forward_flash_attn_ext_qsa_f32(
+@@ -12111,6 +12238,10 @@ static void ggml_compute_forward_flash_attn_ext_qsa_f32(
+ void ggml_compute_forward_flash_attn_ext_qsa(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 5) == 1) {
++        ggml_compute_forward_flash_attn_ext_qsa_bits_f32(params, dst);
++        return;
++    }
+     ggml_compute_forward_flash_attn_ext_qsa_f32(params, dst);
+ }
+ 
+@@ -12210,6 +12341,26 @@ void ggml_compute_forward_qsa_union(
+ 
+     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+ 
++    if (pools == nullptr) {
++        // per-token block bitmask, see ggml_qsa_mask
++        const int64_t n_top      = top_k->ne[0];
++        const int64_t n_tokens   = top_k->ne[1];
++        const int64_t mask_words = dst->ne[0];
++
++        for (int64_t i = params->ith; i < n_tokens; i += params->nth) {
++            int32_t * row = (int32_t *) ((char *) dst->data + i*dst->nb[1]);
++            memset(row, 0, (size_t) mask_words*sizeof(int32_t));
++            for (int64_t j = 0; j < n_top; ++j) {
++                const int32_t p = *(const int32_t *) ((const char *) top_k->data
++                        + j*top_k->nb[0] + i*top_k->nb[1]);
++                if (p >= 0 && p < mask_words*32) {
++                    row[p/32] |= (int32_t) (1u << (p % 32));
++                }
++            }
++        }
++        return;
++    }
++
+     const int64_t tile_q   = ggml_get_op_params_i32(dst, 0);
+     const int64_t u_max    = ggml_get_op_params_i32(dst, 1);
+     const int64_t kpool    = tail->ne[0] + 1;
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
+index b6971f0..80d6f67 100644
+--- a/ggml/src/ggml-cuda/fattn-qsa.cu
++++ b/ggml/src/ggml-cuda/fattn-qsa.cu
+@@ -202,7 +202,14 @@ static void ggml_cuda_flash_attn_ext_qsa_impl(ggml_backend_cuda_context & ctx, g
+         (ctx, &KQV, kvmax.ptr);
+ }
+ 
++static void ggml_cuda_flash_attn_ext_qsa_bits(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
+ void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 5) == 1) {
++        // mode 1: Gufo WMMA kernel, per-query block bitmask (no union, no pools)
++        ggml_cuda_flash_attn_ext_qsa_bits(ctx, dst);
++        return;
++    }
+     const int32_t tile_q = ggml_get_op_params_i32(dst, 3);
+     if (tile_q == 8) {
+         ggml_cuda_flash_attn_ext_qsa_impl<8>(ctx, dst);
+@@ -211,3 +218,779 @@ void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tenso
+         ggml_cuda_flash_attn_ext_qsa_impl<4>(ctx, dst);
+     }
+ }
++
++// ---------------------------------------------------------------------------
++// Gufo WmmaCausalAttention port: sparse QSA with the union built in LDS.
++//
++// Adapted from gufo v0.40 (MIT), src/models/qwen4_35b_a3b/kernels/rocm/
++// kernels.hip.cpp (WmmaCausalAttentionKernel<4, 16, true, 16> and its
++// launcher, LaunchWmmaCausalAttention<16>). See NOTICE.
++//
++// Backend entry: mode 1 of GGML_OP_FLASH_ATTN_EXT_QSA, built by
++// ggml_flash_attn_ext_qsa_bits. Inputs:
++//   q         [D, T, H, 1] f32, the permuted flash-attn layout
++//   k, v      [D, n_kv, Hkv, 1] f16, one contiguous KV stream
++//   mask_bits [mask_words, T] u32: bit b of row t = selection block b (kpool
++//             consecutive cells) selected by query t. Blocks at or past the
++//             query's own incomplete tail block are always visible and need no
++//             bit; the kernel clips them in.
++//   gate      [D*H, T] f32, optional: the output is multiplied by
++//             sigmoid(gate) in the epilogue.
++//
++// Four queries x 8 GQA heads fill 32 rows (2 WMMA row blocks, no padding).
++// Their block selections are unioned in LDS as (block id | members << 28), so
++// no union/expand op, no rows[]/keep[] indirection and no kvmax padding.
++
++#define QSA_WMMA_HEAD_DIM     256
++#define QSA_WMMA_KV_HEADS     2
++#define QSA_WMMA_KV_WIDTH     512
++#define QSA_WMMA_KEYS         16
++#define QSA_WMMA_RATIO        4
++#define QSA_WMMA_QUERY_HEADS  16
++#define QSA_WMMA_PACKED_Q     4
++#define QSA_WMMA_MEMBER_SHIFT 28
++#define QSA_WMMA_PASS_WORDS   (256*8)
++
++// the WMMA builtin only exists for the gfx11/gfx12 target; the kernel body falls
++// back to a pass-through off those targets and supports_op keeps it gfx1151-only
++#if defined(GGML_USE_HIP)
++#define QSA_WMMA_HAS_KERNEL 1
++#else
++#define QSA_WMMA_HAS_KERNEL 0
++#endif
++
++#if QSA_WMMA_HAS_KERNEL
++
++#define QSA_WMMA_THREADS 256
++
++using qsa_v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
++using qsa_v8f  = __attribute__((__vector_size__(8 * sizeof(float)))) float;
++
++// F16 WMMA fragments (wave32): sixteen halves per lane, eight F32 accumulators.
++static __device__ __forceinline__ qsa_v8f qsa_wmma(qsa_v16h a, qsa_v16h b, qsa_v8f c) {
++#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
++    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++#else
++    return c;   // unreachable: the kernel is enabled on gfx11 only
++#endif
++}
++
++static __device__ __forceinline__ qsa_v16h qsa_load_frag(const __half * p) {
++    union {
++        qsa_v16h f;
++        uint4 u[2];
++    } cvt;
++    cvt.u[0] = *reinterpret_cast<const uint4 *>(p);
++    cvt.u[1] = *reinterpret_cast<const uint4 *>(p + 8);
++    return cvt.f;
++}
++
++static __device__ __forceinline__ float qsa_sigmoid(float x) {
++    return 1.0f / (1.0f + expf(-x));
++}
++
++// Lane i receives lane (i ^ offset)'s value: a register move on gfx1151
++// instead of the LDS crossbar round trip __shfl_xor lowers to.
++static __device__ __forceinline__ int qsa_xor_lane(int v, int offset) {
++#if defined(__gfx1151__)
++    switch (offset) {
++        case 1:  return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
++        case 2:  return __builtin_amdgcn_update_dpp(0, v, 0x162, 0xF, 0xF, false);
++        case 4:  return __builtin_amdgcn_update_dpp(0, v, 0x164, 0xF, 0xF, false);
++        case 8:  return __builtin_amdgcn_update_dpp(0, v, 0x168, 0xF, 0xF, false);
++        case 16: return __builtin_amdgcn_permlanex16(v, v, 0x76543210, 0xfedcba98, false, false);
++    }
++#endif
++    return __shfl_xor(v, offset);
++}
++static __device__ __forceinline__ float qsa_xor_lane(float v, int offset) {
++    return __builtin_bit_cast(float, qsa_xor_lane(__builtin_bit_cast(int, v), offset));
++}
++
++// The global inputs are read-only, so completing the LDS traffic is enough;
++// __syncthreads() would also wait for the pending register prefetches.
++static __device__ __forceinline__ __attribute__((convergent)) void qsa_sync_lds() {
++    // __syncthreads() also emits buffer_gl0_inv on gfx11, draining the read-only
++    // pipeline; the global inputs are read-only, so the LDS drain is enough
++    __asm__ __volatile__("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
++}
++
++__launch_bounds__(QSA_WMMA_THREADS, 2) __global__ void qsa_wmma_kernel(
++        const float * __restrict__ q, const float * __restrict__ gate,
++        const __half * __restrict__ k_cache, const __half * __restrict__ v_cache,
++        const uint32_t * __restrict__ mask, uint32_t mask_words,
++        float * __restrict__ out, uint32_t start_pos, uint32_t n_tokens,
++        uint32_t q_token_stride, uint32_t q_head_stride,
++        uint32_t kv_token_stride, uint32_t kv_head_stride,
++        uint32_t out_token_stride, uint32_t out_head_stride,
++        uint32_t gate_token_stride, uint32_t gate_head_stride,
++        float scale) {
++    constexpr uint32_t ratio   = QSA_WMMA_RATIO;
++    constexpr uint32_t gqa     = QSA_WMMA_QUERY_HEADS / QSA_WMMA_KV_HEADS;
++    constexpr uint32_t kRows   = QSA_WMMA_PACKED_Q * gqa;   // 32
++    constexpr uint32_t kRowBlk = kRows / 16;                // 2
++    constexpr uint32_t kKeys   = QSA_WMMA_KEYS;
++    constexpr uint32_t kKeyBlk = kKeys / 16;                // 1
++    constexpr uint32_t kSTiles = kRowBlk * kKeyBlk;         // 2
++    constexpr uint32_t kKSteps = QSA_WMMA_HEAD_DIM / 16;    // 16
++    constexpr uint32_t kKStepsPerWave = kKSteps / 2;        // 8
++    constexpr uint32_t kSoftmaxLanes = 4;
++    constexpr uint32_t kPerLane = kKeys / kSoftmaxLanes;    // 4 == ratio
++    constexpr uint32_t kKStride = QSA_WMMA_HEAD_DIM + 8;
++    constexpr uint32_t kVtStride = kKeys + 8;
++    constexpr uint32_t kBlocksPerTile = kKeys / ratio;      // 4
++    constexpr uint32_t kListCapacity = 4*512 + 4;
++    // every query of the block is live up to here; past it the tile rows are padding
++    constexpr bool kVectorSoftmax = false;
++    constexpr uint32_t kScoreStride = kVectorSoftmax ? 20 : 17;
++    static_assert(kPerLane == ratio, "one selection block per lane");
++
++    const uint32_t tid  = threadIdx.x;
++    const uint32_t lane = tid & 31u;
++    const uint32_t wave = tid >> 5u;
++    const uint32_t sub  = lane & 15u;
++    const uint32_t half_id = lane >> 4u;
++
++    // neighbouring query groups and both KV heads of one group are adjacent in
++    // the launch order so their KV cache lines overlap
++    const uint32_t linear      = blockIdx.y * gridDim.x + blockIdx.x;
++    const uint32_t query_group = linear / QSA_WMMA_KV_HEADS;
++    const uint32_t query_start = query_group * QSA_WMMA_PACKED_Q;
++    const uint32_t kv_head     = linear % QSA_WMMA_KV_HEADS;
++    const uint32_t first_query_head = kv_head * gqa;
++
++    // row (row block rb, row r) -> (local query, query head, live)
++    const auto row_query = [&](uint32_t rb, uint32_t r) {
++        return query_start + (rb*16 + r) / gqa;
++    };
++    const auto row_head = [&](uint32_t rb, uint32_t r) {
++        return first_query_head + (rb*16 + r) % gqa;
++    };
++    const auto row_live = [&](uint32_t rb, uint32_t r) {
++        return (rb*16 + r) < kRows && row_query(rb, r) < n_tokens;
++    };
++
++    __shared__ __half k_lds[kKeys * kKStride];
++    __shared__ __attribute__((aligned(16))) __half v_lds[QSA_WMMA_HEAD_DIM * kVtStride];
++    __shared__ __attribute__((aligned(16))) float s_lds[2][kSTiles][16][kScoreStride];
++    __shared__ __attribute__((aligned(16))) __half p_lds[kRows][kKeys + 8];
++    __shared__ float row_sum[kRows];
++    __shared__ float row_scale[kRows];
++    __shared__ unsigned union_words[kListCapacity];
++    __shared__ unsigned wave_counts[8];
++
++    const uint32_t s_tile = wave % kSTiles;
++    const uint32_t s_kh   = wave / kSTiles;
++    const uint32_t s_rb   = s_tile % kRowBlk;
++    const uint32_t s_kb   = s_tile / kRowBlk;
++
++    qsa_v16h q_frag[kKStepsPerWave];
++    if (wave < 2*kSTiles) {
++        const uint32_t local_query = row_query(s_rb, sub);
++        const bool live = row_live(s_rb, sub);
++        const float * q_row = q + (size_t)(live ? local_query : 0)*q_token_stride +
++                                  (size_t)(live ? row_head(s_rb, sub) : 0)*q_head_stride;
++        #pragma unroll
++        for (uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
++            const uint32_t d0 = ((s_kh*kKStepsPerWave) + ks)*16;
++            const float4 * qp = reinterpret_cast<const float4 *>(q_row + d0);
++            #pragma unroll
++            for (uint32_t v = 0; v < 4; ++v) {
++                const float4 f = live ? qp[v] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++                q_frag[ks][v*4 + 0] = static_cast<_Float16>(f.x*scale);
++                q_frag[ks][v*4 + 1] = static_cast<_Float16>(f.y*scale);
++                q_frag[ks][v*4 + 2] = static_cast<_Float16>(f.z*scale);
++                q_frag[ks][v*4 + 3] = static_cast<_Float16>(f.w*scale);
++            }
++        }
++    }
++
++    // this wave owns dim tiles `wave` and `wave + 8` for both row blocks
++    qsa_v8f o_acc[kRowBlk][2] = {};
++    float running_max = -INFINITY;
++    float running_sum = 0.0f;
++
++    const uint32_t context_end  = start_pos + n_tokens;
++    const uint32_t max_visible  = min(context_end, start_pos + query_start + QSA_WMMA_PACKED_Q);
++    const uint32_t n_blocks     = (max_visible + ratio - 1) / ratio;
++    const uint32_t tail_block   = (start_pos + query_start + 1) / ratio;
++    const unsigned word_count   = (n_blocks + 31) / 32;
++    const bool words_in_lds     = word_count <= kListCapacity;
++    const unsigned live_rows    = min<uint32_t>(QSA_WMMA_PACKED_Q, n_tokens - query_start);
++
++    const auto clip_word = [&](unsigned w, unsigned bits) {
++        if (w*32 >= tail_block) {
++            bits = ~0u;
++        } else if ((w + 1)*32 > tail_block) {
++            bits |= ~0u << (tail_block % 32);
++        }
++        if ((w + 1)*32 > n_blocks) {
++            bits &= (1u << (n_blocks % 32)) - 1u;
++        }
++        return bits;
++    };
++
++    bool compact = false;
++    unsigned selected = 0;
++    {
++        unsigned local_words[8];
++        unsigned row_words[8][QSA_WMMA_PACKED_Q];
++        unsigned pass_first = 0;
++        unsigned pass_words = 0;
++        unsigned words_per_thread = 0;
++        const auto load_pass = [&](unsigned first_word) {
++            pass_first = first_word;
++            pass_words = min(word_count - first_word, (unsigned) QSA_WMMA_PASS_WORDS);
++            words_per_thread = (pass_words + 255) / 256;
++            unsigned count = 0;
++            #pragma unroll
++            for (unsigned j = 0; j < 8; ++j) {
++                const unsigned offset = tid*words_per_thread + j;
++                const unsigned w = first_word + offset;
++                unsigned bits = 0;
++                #pragma unroll
++                for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
++                    row_words[j][r] = 0;
++                }
++                if (j < words_per_thread && offset < pass_words) {
++                    #pragma unroll
++                    for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
++                        if (r < live_rows) {
++                            row_words[j][r] = mask[size_t(query_start + r)*mask_words + w];
++                            bits |= row_words[j][r];
++                        }
++                    }
++                    bits = clip_word(w, bits);
++                }
++                local_words[j] = bits;
++                count += __popc(bits);
++            }
++            return count;
++        };
++        const auto scan_counts = [&](unsigned count, unsigned * prefix) {
++            unsigned scan = count;
++            #pragma unroll
++            for (unsigned offset = 1; offset < 32; offset *= 2) {
++                unsigned before = __shfl_up(scan, offset, 32);
++                if (lane >= offset) {
++                    scan += before;
++                }
++            }
++            if (lane == 31) {
++                wave_counts[wave] = scan;
++            }
++            __syncthreads();
++            unsigned before = scan - count;
++            unsigned total = 0;
++            #pragma unroll
++            for (unsigned w = 0; w < 8; ++w) {
++                if (w < wave) {
++                    before += wave_counts[w];
++                }
++                total += wave_counts[w];
++            }
++            *prefix = before;
++            return total;
++        };
++        const auto emit_entries = [&](unsigned index, bool bounded) {
++            #pragma unroll
++            for (unsigned j = 0; j < 8; ++j) {
++                const unsigned word = pass_first + tid*words_per_thread + j;
++                unsigned bits = local_words[j];
++                while (bits) {
++                    const unsigned bit = __builtin_ctz(bits);
++                    unsigned members = 0;
++                    #pragma unroll
++                    for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
++                        members |= ((row_words[j][r] >> bit) & 1u) << r;
++                    }
++                    if (!bounded || index < kListCapacity) {
++                        union_words[index] = (word*32 + bit) | (members << QSA_WMMA_MEMBER_SHIFT);
++                    }
++                    ++index;
++                    bits &= bits - 1;
++                }
++            }
++        };
++        const auto store_words = [&] {
++            #pragma unroll
++            for (unsigned j = 0; j < 8; ++j) {
++                const unsigned offset = tid*words_per_thread + j;
++                if (j < words_per_thread && offset < pass_words) {
++                    union_words[pass_first + offset] = local_words[j];
++                }
++            }
++        };
++        if (word_count <= QSA_WMMA_PASS_WORDS) {
++            unsigned prefix = 0;
++            selected = scan_counts(load_pass(0), &prefix);
++            compact = selected <= kListCapacity;
++            if (compact) {
++                emit_entries(prefix, false);
++            } else {
++                store_words();
++            }
++        } else {
++            for (unsigned first = 0; first < word_count; first += QSA_WMMA_PASS_WORDS) {
++                if (first != 0) {
++                    __syncthreads();
++                }
++                unsigned prefix = 0;
++                const unsigned total = scan_counts(load_pass(first), &prefix);
++                emit_entries(selected + prefix, true);
++                selected += total;
++            }
++            compact = selected <= kListCapacity;
++            if (!compact && words_in_lds) {
++                __syncthreads();
++                for (unsigned first = 0; first < word_count; first += QSA_WMMA_PASS_WORDS) {
++                    load_pass(first);
++                    store_words();
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    const auto union_word = [&](uint32_t w) -> uint32_t {
++        if (words_in_lds) {
++            return union_words[w];
++        }
++        unsigned bits = 0;
++        #pragma unroll
++        for (unsigned r = 0; r < QSA_WMMA_PACKED_Q; ++r) {
++            if (r < live_rows) {
++                bits |= mask[size_t(query_start + r)*mask_words + w];
++            }
++        }
++        return clip_word(w, bits);
++    };
++    const auto next_block = [&](uint32_t b) -> uint32_t {
++        while (b < tail_block && b < n_blocks) {
++            const uint32_t bits = union_word(b / 32) >> (b % 32);
++            if (bits != 0) {
++                return min(b + static_cast<uint32_t>(__builtin_ctz(bits)), tail_block);
++            }
++            b = min(((b / 32) + 1)*32u, tail_block);
++        }
++        return b;
++    };
++
++    struct Tile {
++        uint32_t block[kBlocksPerTile];
++        uint32_t count;
++        uint32_t members;
++    };
++    const auto gather_tile = [&](uint32_t b, Tile & tile) {
++        if (compact) {
++            tile.count = min(kBlocksPerTile, selected - min(b, selected));
++            tile.members = 0;
++            #pragma unroll
++            for (unsigned i = 0; i < kBlocksPerTile; ++i) {
++                const unsigned entry = b + i < selected ? union_words[b + i] : 0u;
++                tile.block[i] = b + i < selected ? entry & ((1u << QSA_WMMA_MEMBER_SHIFT) - 1u) : n_blocks;
++                tile.members |= (entry >> QSA_WMMA_MEMBER_SHIFT) << (i*QSA_WMMA_PACKED_Q);
++            }
++            return b + tile.count;
++        }
++        tile.count = 0;
++        tile.members = 0;
++        #pragma unroll
++        for (uint32_t i = 0; i < kBlocksPerTile; ++i) {
++            b = next_block(b);
++            const bool have = b < n_blocks;
++            tile.block[i] = have ? b : n_blocks;
++            tile.count += have ? 1u : 0u;
++            b = have ? b + 1 : b;
++        }
++        return b;
++    };
++    // key position of tile row r, or context_end past the tile
++    const auto tile_key = [&](const Tile & tile, uint32_t r) {
++        const uint32_t i = r / ratio;
++        uint32_t blk = n_blocks;
++        #pragma unroll
++        for (uint32_t j = 0; j < kBlocksPerTile; ++j) {
++            if (i == j) {
++                blk = tile.block[j];
++            }
++        }
++        return blk < n_blocks ? (blk*ratio) + (r % ratio) : context_end;
++    };
++
++    constexpr uint32_t kKRegs = (kKeys * (QSA_WMMA_HEAD_DIM / 8)) / QSA_WMMA_THREADS;   // 2
++    constexpr uint32_t kVRegs = (kKeys * QSA_WMMA_HEAD_DIM) / (QSA_WMMA_THREADS * 8);   // 2
++    static_assert(kKRegs * QSA_WMMA_THREADS == kKeys * (QSA_WMMA_HEAD_DIM / 8), "K stages evenly");
++    const uint32_t v_key   = lane % kKeys;
++    const uint32_t v_slice = (tid / kKeys) * (kVRegs * 8);
++    const __half * v_base  = v_cache + (size_t) kv_head*kv_head_stride + v_slice;
++    const __half * k_base  = k_cache + (size_t) kv_head*kv_head_stride;
++
++    const auto load_v = [&](const Tile & tile, uint4 * dst) {
++        const uint32_t key_position = tile_key(tile, v_key);
++        const bool live = key_position < context_end;
++        const __half * src = v_base + (size_t)(live ? key_position : 0)*kv_token_stride;
++        #pragma unroll
++        for (uint32_t j = 0; j < kVRegs; ++j) {
++            dst[j] = live ? *reinterpret_cast<const uint4 *>(src + j*8) : make_uint4(0u, 0u, 0u, 0u);
++        }
++    };
++    const auto load_k = [&](const Tile & tile, uint4 * dst) {
++        #pragma unroll
++        for (uint32_t n = 0; n < kKRegs; ++n) {
++            const uint32_t idx = tid + n*QSA_WMMA_THREADS;
++            const uint32_t key_position = tile_key(tile, idx / (QSA_WMMA_HEAD_DIM / 8));
++            const uint32_t d8 = (idx % (QSA_WMMA_HEAD_DIM / 8))*8;
++            const bool live = key_position < context_end;
++            dst[n] = live ? *reinterpret_cast<const uint4 *>(k_base + (size_t) key_position*kv_token_stride + d8)
++                          : make_uint4(0u, 0u, 0u, 0u);
++        }
++    };
++    const auto stage_k = [&](const uint4 * regs) {
++        #pragma unroll
++        for (uint32_t n = 0; n < kKRegs; ++n) {
++            const uint32_t idx = tid + n*QSA_WMMA_THREADS;
++            const uint32_t key_row = idx / (QSA_WMMA_HEAD_DIM / 8);
++            const uint32_t d8 = (idx % (QSA_WMMA_HEAD_DIM / 8))*8;
++            *reinterpret_cast<uint4 *>(&k_lds[key_row*kKStride + d8]) = regs[n];
++        }
++    };
++    const auto stage_v = [&](const uint4 * regs) {
++        // neighbouring lanes hold neighbouring keys of the same dims; swapping
++        // one half with the partner lets each lane store a key pair of one dim
++        // as a word: the even lane the even dim, the odd lane the odd dim
++        const bool odd = (v_key & 1u) != 0u;
++        #pragma unroll
++        for (uint32_t j = 0; j < kVRegs; ++j) {
++            const uint32_t words[4] = { regs[j].x, regs[j].y, regs[j].z, regs[j].w };
++            #pragma unroll
++            for (uint32_t w = 0; w < 4; ++w) {
++                const uint32_t own = words[w];
++                const uint32_t partner = static_cast<uint32_t>(__builtin_amdgcn_mov_dpp(
++                        static_cast<int>(own), 0xB1, 0xF, 0xF, false));
++                const uint32_t pair = odd ? __builtin_amdgcn_perm(partner, own, 0x03020706U)
++                                          : __builtin_amdgcn_perm(partner, own, 0x05040100U);
++                const uint32_t dim = v_slice + j*8 + 2*w + (odd ? 1u : 0u);
++                *reinterpret_cast<uint32_t *>(&v_lds[dim*kVtStride + (v_key & ~1u)]) = pair;
++            }
++        }
++    };
++
++    // --- S = Q K^T of the tile in k_lds; each half writes its own slot ---
++    const auto scores = [&] {
++        if (wave < 2*kSTiles) {
++            qsa_v8f s_acc = {};
++            #pragma unroll
++            for (uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
++                const uint32_t d0 = ((s_kh*kKStepsPerWave) + ks)*16;
++                const qsa_v16h k_frag = qsa_load_frag(&k_lds[((s_kb*16 + sub)*kKStride) + d0]);
++                s_acc = qsa_wmma(q_frag[ks], k_frag, s_acc);
++                // bound temporary K fragments without changing the dot sequence
++#if defined(__gfx1151__)
++                if ((ks + 1) % 2 == 0) {
++                    __builtin_amdgcn_sched_barrier(0);
++                }
++#endif
++            }
++            #pragma unroll
++            for (uint32_t i = 0; i < 8; ++i) {
++                s_lds[s_kh][s_tile][(2*i) + half_id][sub] = s_acc[i];
++            }
++        }
++    };
++
++    // --- online softmax of the scores in s_lds, four lanes per query row ---
++    const auto softmax = [&](const Tile & tile) {
++        const uint32_t rg = tid / kSoftmaxLanes;
++        if (rg < kRows) {
++            const uint32_t seg = tid % kSoftmaxLanes;
++            const uint32_t rb  = rg / 16;
++            const uint32_t row = rg % 16;
++            const uint32_t local_query = row_query(rb, row);
++            const bool live_row = row_live(rb, row);
++            const uint32_t absolute_query = start_pos + local_query;
++            const uint32_t tail_start = ((absolute_query + 1) / ratio)*ratio;
++            const uint32_t * words = (!live_row || mask == nullptr)
++                ? nullptr : mask + (size_t) local_query*mask_words;
++            float part_max = -INFINITY;
++            float vals[kPerLane];
++            float s0v[kPerLane];
++            float s1v[kPerLane];
++            bool block_selected = true;
++            uint32_t blk = n_blocks;
++            #pragma unroll
++            for (uint32_t j = 0; j < kBlocksPerTile; ++j) {
++                if (seg == j) {
++                    blk = tile.block[j];
++                }
++            }
++            if (words != nullptr && blk < n_blocks && blk*ratio < tail_start) {
++                const uint32_t member = seg*QSA_WMMA_PACKED_Q + (local_query - query_start);
++                block_selected = compact ? ((tile.members >> member) & 1u) != 0u
++                                         : ((words[blk/32] >> (blk % 32)) & 1u) != 0u;
++            }
++            #pragma unroll
++            for (uint32_t m = 0; m < kPerLane; ++m) {
++                s0v[m] = s1v[m] = 0.0f;
++            }
++            if (live_row && block_selected && blk < n_blocks) {
++                #pragma unroll
++                for (uint32_t m = 0; m < kPerLane; ++m) {
++                    const uint32_t col = seg*kPerLane + m;
++                    const uint32_t s_index = ((col / 16)*kRowBlk) + rb;
++                    s0v[m] = s_lds[0][s_index][row][col % 16];
++                    s1v[m] = s_lds[1][s_index][row][col % 16];
++                }
++            }
++            #pragma unroll
++            for (uint32_t m = 0; m < kPerLane; ++m) {
++                const uint32_t col = seg*kPerLane + m;
++                const uint32_t key_position = tile_key(tile, col);
++                const bool valid = live_row && key_position <= absolute_query &&
++                    key_position < context_end && block_selected;
++                vals[m] = valid ? (s0v[m] + s1v[m]) : -INFINITY;
++                part_max = fmaxf(part_max, vals[m]);
++            }
++            #pragma unroll
++            for (uint32_t off = 1; off < kSoftmaxLanes; off <<= 1) {
++                part_max = fmaxf(part_max, qsa_xor_lane(part_max, (int) off));
++            }
++            const float prev_max = running_max;
++            const float next_max = fmaxf(prev_max, part_max);
++            const float prior_scale = isfinite(prev_max) ? expf(prev_max - next_max) : 0.0f;
++            float part_sum = 0.0f;
++            __half p[kPerLane];
++            #pragma unroll
++            for (uint32_t m = 0; m < kPerLane; ++m) {
++                const float w = isfinite(vals[m]) ? expf(vals[m] - next_max) : 0.0f;
++                part_sum += w;
++                p[m] = static_cast<__half>(w);
++            }
++            #pragma unroll
++            for (uint32_t m = 0; m < kPerLane; ++m) {
++                p_lds[rg][seg*kPerLane + m] = p[m];
++            }
++            #pragma unroll
++            for (uint32_t off = 1; off < kSoftmaxLanes; off <<= 1) {
++                part_sum += qsa_xor_lane(part_sum, (int) off);
++            }
++            running_max = next_max;
++            running_sum = __fmaf_rn(prior_scale, running_sum, part_sum);
++            if (seg == 0) {
++                row_scale[rg] = prior_scale;
++            }
++        }
++    };
++
++    // --- rescale the running O, then O += P V ---
++    const auto accumulate = [&](const Tile & tile) {
++        #pragma unroll
++        for (uint32_t rb = 0; rb < kRowBlk; ++rb) {
++            float sc[8];
++            #pragma unroll
++            for (uint32_t i = 0; i < 8; ++i) {
++                sc[i] = row_scale[rb*16 + 2*i + half_id];
++            }
++            #pragma unroll
++            for (uint32_t t = 0; t < 2; ++t) {
++                #pragma unroll
++                for (uint32_t i = 0; i < 8; ++i) {
++                    o_acc[rb][t][i] *= sc[i];
++                }
++            }
++        }
++        #pragma unroll
++        for (uint32_t t = 0; t < 2; ++t) {
++            const uint32_t dim_tile = wave + t*8;
++            qsa_v16h v_frag[kKeyBlk];
++            #pragma unroll
++            for (uint32_t kb = 0; kb < kKeyBlk; ++kb) {
++                v_frag[kb] = qsa_load_frag(&v_lds[(dim_tile*16 + sub)*kVtStride + kb*16]);
++            }
++            #pragma unroll
++            for (uint32_t rb = 0; rb < kRowBlk; ++rb) {
++                #pragma unroll
++                for (uint32_t kb = 0; kb < kKeyBlk; ++kb) {
++                    const qsa_v16h p_frag = qsa_load_frag(&p_lds[rb*16 + sub][kb*16]);
++                    o_acc[rb][t] = qsa_wmma(p_frag, v_frag[kb], o_acc[rb][t]);
++                }
++            }
++        }
++    };
++
++    // Two level software pipeline: phase A of step j accumulates tile j's PV
++    // while the score waves compute tile j+1's S; phase B runs tile j+1's
++    // softmax while staging K for tile j+2 and V for tile j+1, whose registers
++    // were loaded one step earlier.
++    uint4 k_regs[kKRegs] = {};
++    uint4 v_regs[kVRegs] = {};
++    Tile cur;
++    Tile next;
++    Tile k_tile;
++    Tile v_tile;
++    uint32_t cursor = gather_tile(0, cur);
++    if (cur.count != 0) {
++        load_k(cur, k_regs);
++        load_v(cur, v_regs);
++    }
++    stage_k(k_regs);
++    stage_v(v_regs);
++    cursor = gather_tile(cursor, next);
++    if (next.count != 0) {
++        load_k(next, k_regs);
++        load_v(next, v_regs);
++    }
++    qsa_sync_lds();
++    if (cur.count != 0) {
++        scores();
++    }
++    qsa_sync_lds();
++    if (cur.count != 0) {
++        softmax(cur);
++    }
++    stage_k(k_regs);
++    v_tile = next;
++    cursor = gather_tile(cursor, k_tile);
++    if (k_tile.count != 0) {
++        load_k(k_tile, k_regs);
++    }
++    qsa_sync_lds();
++
++    while (cur.count != 0) {
++        if (next.count != 0) {
++            scores();
++        }
++        accumulate(cur);
++        // finish PV before the barrier; left alone the compiler sinks these
++        // WMMAs into phase B behind the softmax
++        #pragma unroll
++        for (uint32_t rb = 0; rb < kRowBlk; ++rb) {
++            #pragma unroll
++            for (uint32_t t = 0; t < 2; ++t) {
++                asm volatile("" : "+v"(o_acc[rb][t]));
++            }
++        }
++        qsa_sync_lds();
++        if (next.count != 0) {
++            softmax(next);
++        }
++        stage_v(v_regs);
++        stage_k(k_regs);
++        cur = next;
++        next = k_tile;
++        v_tile = next;
++        cursor = gather_tile(cursor, k_tile);
++        if (k_tile.count != 0) {
++            load_k(k_tile, k_regs);
++        }
++        if (v_tile.count != 0) {
++            load_v(v_tile, v_regs);
++        }
++        qsa_sync_lds();
++    }
++    if (tid < kRows*kSoftmaxLanes && tid % kSoftmaxLanes == 0) {
++        row_sum[tid / kSoftmaxLanes] = running_sum;
++    }
++    qsa_sync_lds();
++
++    // --- epilogue: normalize and apply the sigmoid output gate ---
++    #pragma unroll
++    for (uint32_t rb = 0; rb < kRowBlk; ++rb) {
++        #pragma unroll
++        for (uint32_t t = 0; t < 2; ++t) {
++            const uint32_t dim_tile = wave + t*8;
++            #pragma unroll
++            for (uint32_t i = 0; i < 8; ++i) {
++                const uint32_t row = 2*i + half_id;
++                if (!row_live(rb, row)) {
++                    continue;
++                }
++                const float denominator = row_sum[rb*16 + row];
++                const size_t offset = (size_t) row_query(rb, row)*out_token_stride +
++                                      (size_t) row_head(rb, row)*out_head_stride +
++                                      dim_tile*16 + sub;
++                float value = denominator > 0.0f ? o_acc[rb][t][i] / denominator : 0.0f;
++                if (gate != nullptr) {
++                    value *= qsa_sigmoid(gate[(size_t) row_query(rb, row)*gate_token_stride +
++                                              (size_t) row_head(rb, row)*gate_head_stride +
++                                              dim_tile*16 + sub]);
++                }
++                out[offset] = value;
++            }
++        }
++    }
++}
++
++#endif // QSA_WMMA_HAS_KERNEL
++
++// ---------------------------------------------------------------------------
++// host side of the WMMA sparse path
++
++#if QSA_WMMA_HAS_KERNEL
++
++static void ggml_cuda_flash_attn_ext_qsa_bits_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    const ggml_tensor * m = dst->src[3];
++    const ggml_tensor * g = dst->src[4];
++
++    const int64_t DKQ = q->ne[0];
++    const int64_t T   = q->ne[1];
++    const int64_t H   = q->ne[2];
++    const int64_t Hkv = k->ne[2];
++
++    float scale = 0.0f;
++    memcpy(&scale, dst->op_params, sizeof(float));
++    const int64_t n_kv      = ggml_get_op_params_i32(dst, 1);
++    const int64_t start_pos = ggml_get_op_params_i32(dst, 2);
++
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(DKQ == 256 && k->ne[0] == 256 && v->ne[0] == 256);
++    GGML_ASSERT(H == 16 && Hkv == 2 && k->ne[2] == 2 && v->ne[2] == 2);
++    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++    GGML_ASSERT(m->type == GGML_TYPE_I32);
++    GGML_ASSERT(g == nullptr || g->type == GGML_TYPE_F32);
++    GGML_ASSERT(start_pos >= 0 && start_pos + T <= n_kv);
++    GGML_ASSERT((int64_t) m->ne[1] == T);
++    GGML_ASSERT((int64_t) m->ne[0]*128 >= start_pos + T);
++
++    const int64_t mask_words = m->ne[0];
++
++    const dim3 grid((unsigned) ((T + QSA_WMMA_PACKED_Q - 1) / QSA_WMMA_PACKED_Q), (unsigned) Hkv, 1);
++    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(
++            grid, dim3(QSA_WMMA_THREADS, 1, 1), 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(qsa_wmma_kernel, lp,
++        (const float *) q->data,
++        g != nullptr ? (const float *) g->data : nullptr,
++        (const __half *) k->data,
++        (const __half *) v->data,
++        (const uint32_t *) m->data,
++        (uint32_t) mask_words,
++        (float *) dst->data,
++        (uint32_t) start_pos, (uint32_t) T,
++        (uint32_t) (q->nb[1] / sizeof(float)), (uint32_t) (q->nb[2] / sizeof(float)),
++        (uint32_t) (k->nb[1] / sizeof(__half)), (uint32_t) (k->nb[2] / sizeof(__half)),
++        (uint32_t) (dst->nb[2] / sizeof(float)), (uint32_t) (dst->nb[1] / sizeof(float)),
++        g != nullptr ? (uint32_t) (g->nb[1] / sizeof(float)) : 0u,
++        g != nullptr ? (uint32_t) (g->nb[0] * DKQ / sizeof(float)) : 0u,
++        scale);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++#else
++
++static void ggml_cuda_flash_attn_ext_qsa_bits_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    GGML_UNUSED(ctx);
++    GGML_UNUSED(dst);
++    GGML_ABORT("QSA WMMA kernel is not available on this device");
++}
++
++#endif
++
++static void ggml_cuda_flash_attn_ext_qsa_bits(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_flash_attn_ext_qsa_bits_impl(ctx, dst);
++}
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d0c2b0e..7166075 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5692,6 +5692,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+         case GGML_OP_QSA_UNION:
+             // Phase 2a keeps the fast path on the target part only; other devices use the CPU reference.
++            if (op->src[2] == nullptr) {
++                // bitmask mode: ggml_qsa_mask, only top_k is an input
++                return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
++                    op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
++                    op->src[3] == nullptr;
++            }
+             return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+                 op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
+                 op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 &&
+@@ -5701,6 +5707,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+                 ggml_cuda_qsa_indexer_topk_supported(dev_ctx->device, op);
+         case GGML_OP_FLASH_ATTN_EXT_QSA:
++            if (ggml_get_op_params_i32(op, 5) == 1) {
++                // Gufo WMMA bitmask path
++                return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
++                    op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
++                    op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 &&
++                    op->src[3]->type == GGML_TYPE_I32 &&
++                    (op->src[4] == nullptr || op->src[4]->type == GGML_TYPE_F32) &&
++                    op->src[0]->ne[0] == 256 && op->src[1]->ne[0] == 256 && op->src[2]->ne[0] == 256 &&
++                    op->src[0]->ne[2] == 16 && op->src[1]->ne[2] == 2 &&
++                    op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 && op->src[2]->ne[3] == 1;
++            }
+             return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
+                 op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                 op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 &&
+diff --git a/ggml/src/ggml-cuda/qsa-union.cu b/ggml/src/ggml-cuda/qsa-union.cu
+index 7a96a41..dcfc177 100644
+--- a/ggml/src/ggml-cuda/qsa-union.cu
++++ b/ggml/src/ggml-cuda/qsa-union.cu
+@@ -161,6 +161,32 @@ static __global__ void qsa_union_kernel(
+     }
+ }
+ 
++// One block per token: zero the mask row, then set the bits of the live picks.
++// top_k entries are pool ids, which equal block ids for a single sequence.
++static __global__ void qsa_mask_kernel(
++        const int32_t * __restrict__ top_k,
++        int32_t       * __restrict__ dst,
++        const int64_t n_top, const int64_t mask_words,
++        const int64_t tk0, const int64_t tk1,
++        const int64_t sd1) {
++    const int64_t t   = blockIdx.x;
++    const int     tid = threadIdx.x;
++    const int     nthreads = blockDim.x;
++
++    int32_t * row = dst + t*sd1;
++    for (int64_t w = tid; w < mask_words; w += nthreads) {
++        row[w] = 0;
++    }
++    __syncthreads();
++
++    for (int64_t j = tid; j < n_top; j += nthreads) {
++        const int32_t p = top_k[j*tk0 + t*tk1];
++        if (p >= 0 && p < mask_words*32) {
++            atomicOr((unsigned *) &row[p/32], 1u << (p % 32));
++        }
++    }
++}
++
+ static void qsa_union_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * top_k = dst->src[0];
+     const ggml_tensor * score = dst->src[1];
+@@ -168,6 +194,23 @@ static void qsa_union_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * tail  = dst->src[3];
+ 
+     GGML_ASSERT(top_k->type == GGML_TYPE_I32);
++
++    if (pools == nullptr) {
++        // per-token block bitmask, see ggml_qsa_mask
++        const int64_t n_top      = top_k->ne[0];
++        const int64_t n_tokens   = top_k->ne[1];
++        const int64_t mask_words = dst->ne[0];
++        const dim3 block_dims(QSA_UNION_BLOCK_SIZE, 1, 1);
++        const dim3 grid_dims((unsigned) n_tokens, 1, 1);
++        const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++        ggml_cuda_kernel_launch(qsa_mask_kernel, lp,
++                (const int32_t *) top_k->data,
++                (int32_t *) dst->data,
++                n_top, mask_words,
++                top_k->nb[0]/sizeof(int32_t), top_k->nb[1]/sizeof(int32_t),
++                dst->nb[1]/sizeof(int32_t));
++        return;
++    }
+     GGML_ASSERT(score == nullptr || score->type == GGML_TYPE_F32);
+     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 0cf4ea1..ae74cef 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5813,6 +5813,48 @@ struct ggml_tensor * ggml_flash_attn_ext_qsa(
+     return result;
+ }
+ 
++// ggml_flash_attn_ext_qsa_bits
++
++struct ggml_tensor * ggml_flash_attn_ext_qsa_bits(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * mask,
++        struct ggml_tensor  * gate,
++        float                 scale,
++        int32_t               start_pos) {
++    GGML_ASSERT(q->type == GGML_TYPE_F32);
++    GGML_ASSERT(q->nb[0] == sizeof(float));
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++    GGML_ASSERT(mask->type == GGML_TYPE_I32);
++    GGML_ASSERT(gate == NULL || gate->type == GGML_TYPE_F32);
++    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
++    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0]);
++    GGML_ASSERT(q->ne[2] == 16 && k->ne[2] == 2 && v->ne[2] == 2);
++    GGML_ASSERT(mask->ne[1] == q->ne[1]);
++    GGML_ASSERT(start_pos >= 0 && (int64_t) start_pos + q->ne[1] <= k->ne[1]);
++    GGML_ASSERT((int64_t) mask->ne[0]*128 >= (int64_t) start_pos + q->ne[1]);
++
++    // permute(0, 2, 1, 3), as ggml_flash_attn_ext
++    int64_t ne[4] = { v->ne[0], q->ne[2], q->ne[1], q->ne[3] };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
++
++    ggml_set_op_params_f32(result, 0, scale);
++    ggml_set_op_params_i32(result, 1, (int32_t) k->ne[1]);    // n_kv
++    ggml_set_op_params_i32(result, 2, start_pos);
++    ggml_set_op_params_i32(result, 5, 1);                     // mode 1: WMMA bitmask path
++
++    result->op     = GGML_OP_FLASH_ATTN_EXT_QSA;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = mask;
++    result->src[4] = gate;
++
++    return result;
++}
++
+ 
+ enum ggml_prec ggml_flash_attn_ext_get_prec(
+         const struct ggml_tensor * a) {
+@@ -7180,6 +7222,29 @@ struct ggml_tensor * ggml_qsa_union(
+     return result;
+ }
+ 
++// ggml_qsa_mask
++
++struct ggml_tensor * ggml_qsa_mask(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * top_k,
++        int32_t               start_pos,
++        int32_t               n_kv_live) {
++    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
++    GGML_ASSERT(top_k->ne[2] == 1 && top_k->ne[3] == 1);
++    GGML_ASSERT(start_pos >= 0 && n_kv_live > start_pos);
++
++    const int64_t mask_words = ((int64_t) n_kv_live + 127)/128;
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, mask_words, top_k->ne[1]);
++
++    ggml_set_op_params_i32(result, 0, -1);   // mask mode marker (tile_q is never negative)
++    ggml_set_op_params_i32(result, 3, n_kv_live);
++
++    result->op     = GGML_OP_QSA_UNION;
++    result->src[0] = top_k;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..e22b447 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -747,6 +747,39 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+     return kpool_cur().n_new_g;
+ }
+ 
++bool llama_memory_hybrid_idx_context::kpool_ubatch_identity(const llama_ubatch & ub) const {
++    if (!kpool_track()) {
++        return false;
++    }
++
++    const auto * idx = mem->get_mem_idx();
++    if (idx == nullptr || idx->get_n_stream() != 1 || !mem->kpool_layout_ready()) {
++        return false;
++    }
++
++    if (ub.n_seqs != 1 || ub.n_tokens == 0 || ub.n_tokens != ub.n_seq_tokens) {
++        return false;
++    }
++    const llama_pos p0 = ub.pos[0];
++    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
++        if (ub.pos[i] != p0 + (llama_pos) i) {
++            return false;
++        }
++    }
++
++    // every cell of the sequence sits at its own position, and the sequence starts at 0
++    const auto & sq = mem->kpool_layout_get().seqs[ub.seq_id[0][0]];
++    if (sq.strm != 0 || sq.pos_min != 0 || sq.cells.empty()) {
++        return false;
++    }
++    for (size_t i = 0; i < sq.cells.size(); ++i) {
++        if (sq.cells[i].first != (llama_pos) i || sq.cells[i].second != (uint32_t) i) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index ebd082a..23aa717 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -93,6 +93,7 @@ public:
+ 
+     const kpool_layout & kpool_layout_update();
+     const kpool_layout & kpool_layout_get() const;
++    bool                 kpool_layout_ready() const { return kpool_lay != nullptr; }
+ 
+     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
+     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
+@@ -109,6 +110,7 @@ public:
+     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
+     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+ 
++
+ private:
+     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
+     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
+@@ -140,7 +142,7 @@ public:
+         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
+         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+ 
+-    private:
++private:
+         friend class llama_memory_hybrid_idx_context;
+ 
+         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+@@ -152,6 +154,12 @@ public:
+ 
+     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
+ 
++    // True when this ubatch is a single unfragmented sequence whose KV cells sit at their own
++    // positions and whose first position is 0: a pool id then addresses its keys directly as
++    // block*4 + r, which is what the Gufo WMMA sparse kernel relies on.
++    bool kpool_ubatch_identity(const llama_ubatch & ub) const;
++
++
+     // used for errors
+     explicit llama_memory_hybrid_idx_context(llama_memory_status status);
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 2ab6e20..c31c298 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3195,7 +3195,11 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * qsa_pools,
+                         int64_t   n_sel,
+                           float   kq_scale,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * qsa_mask_bits,   // Gufo WMMA path: per-token block bitmask
++                         int32_t  qsa_start_pos,   // position of the first query == its KV cell
++                    ggml_tensor * qsa_gate,        // optional sigmoid output gate, fused in the kernel
++                          bool  * gate_applied);
+ 
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+@@ -3207,7 +3211,9 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+                             int   il,
+-                    ggml_tensor ** qsa_out);
++                    ggml_tensor ** qsa_out,
++                    ggml_tensor ** qsa_bits_out,
++                         int32_t * start_pos_out);
+ 
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index b2c9e02..9580af8 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -957,7 +957,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
+         int                                     il,
+-        ggml_tensor **                          qsa_out) {
++        ggml_tensor **                          qsa_out,
++        ggml_tensor **                          qsa_bits_out,
++             int32_t *                          start_pos_out) {
+     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+ 
+     const int64_t idx_dim = hparams.indexer_head_size;
+@@ -1030,6 +1032,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
+         inp_kpool->n_kv >= 8192 && n_tokens >= tile_q && n_tokens % tile_q == 0;
+ 
++    // Gufo WMMA path: the union is built inside the attention kernel from a per-token block
++    // bitmask, so the union/expand ops and the rows[]/keep[] indirection are gone. It needs one
++    // unfragmented sequence (a pool id then addresses its keys as block*4 + r) and the bitmask
++    // covers the live context exactly.
++    static const bool qsa_wmma_enabled = []() {
++        const char * v = getenv("LLAMA_QWEN4_QSA_WMMA");
++        return !(v != nullptr && v[0] == '0');
++    }();
++    const int32_t qsa_start_pos = n_tokens > 0 ? (int32_t) ubatch.pos[0] : 0;
++    const bool qsa_bits = qsa_sparse && qsa_wmma_enabled && n_tokens % 4 == 0 &&
++        mctx_hyb->kpool_ubatch_identity(ubatch) &&
++        (int64_t) qsa_start_pos + n_tokens <= inp_kpool->n_kv;
++
++    *qsa_bits_out = nullptr;
++    *start_pos_out = qsa_start_pos;
++
+     // Phase 2c: fused indexer + exact top-k. The score matrix is not built and the top-k runs inside
+     // the indexer op, which saves the [n_pool, n_tokens] write plus the radix read passes. Works only
+     // on the sparse path (nothing else consumes the scores there) and at the op's tiling (4 indexer
+@@ -1050,6 +1068,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+         cb(top_k, "indexer_top_k", il);
+     }
++    if (qsa_bits) {
++        ggml_tensor * mask = ggml_qsa_mask(ctx0, top_k, qsa_start_pos, qsa_start_pos + (int32_t) n_tokens);
++        cb(mask, "qsa_mask", il);
++        *qsa_bits_out = mask;
++        return nullptr;
++    }
+     if (qsa_sparse) {
+         ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
+                 inp_kpool->tail_idxs, tile_q, 0);
+@@ -1148,7 +1172,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor *             qsa_pools,
+         int64_t                   n_sel,
+         float                     kq_scale,
+-        int                       il) {
++        int                       il,
++        ggml_tensor *             qsa_mask_bits,
++        int32_t                   qsa_start_pos,
++        ggml_tensor *             qsa_gate,
++        bool                    * gate_applied) {
+     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
+     if (inp->self_k_rot[il]) {
+@@ -1183,7 +1211,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+     ggml_tensor * cur;
+-    if (qsa) {
++    if (qsa_mask_bits) {
++        // Gufo WMMA sparse attention: the kernel unions the 4-query tile selections in LDS and
++        // reads the KV cache directly, and applies the sigmoid output gate in its epilogue.
++        GGML_ASSERT(sel == nullptr && qsa == nullptr);
++        GGML_ASSERT(k->ne[3] == 1);
++        GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++        GGML_ASSERT(v->nb[1] <= v->nb[2]);   // the direct KV addressing needs the token-major layout
++
++        const auto to4 = [&](ggml_tensor * t) {
++            return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], 1,
++                t->nb[1], t->nb[2], t->nb[2]*t->ne[2], 0);
++        };
++        ggml_tensor * qp = ggml_permute(ctx0, to4(q), 0, 2, 1, 3);
++        ggml_tensor * kp = ggml_permute(ctx0, to4(k), 0, 2, 1, 3);
++        ggml_tensor * vp = ggml_permute(ctx0, to4(v), 0, 2, 1, 3);
++        cur = ggml_flash_attn_ext_qsa_bits(ctx0, qp, kp, vp, qsa_mask_bits, qsa_gate,
++                kq_scale, qsa_start_pos);
++        // [D, H, T] -> [D*H, T], as build_attn_mha does
++        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
++        if (gate_applied != nullptr) {
++            *gate_applied = qsa_gate != nullptr;
++        }
++    } else if (qsa) {
+         // Phase 2b: the union + per-query qmask select the cells inside the kernel
+         GGML_ASSERT(sel == nullptr && k->ne[3] == 1);
+         GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
+@@ -1222,7 +1272,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+     ggml_tensor * qsa_union = nullptr;
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &qsa_union) : nullptr;
++    ggml_tensor * qsa_bits  = nullptr;
++    int32_t       qsa_start_pos = 0;
++    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il,
++            &qsa_union, &qsa_bits, &qsa_start_pos) : nullptr;
++    bool gate_applied = false;
+ 
+     const llama_rope_params rope_params = model.get_rope_params(cparams, il);
+     // the fused projection only decodes Q4_K/Q6_K weights; an all-Q8_0 sidecar (the
+@@ -1314,8 +1368,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+-    if (sel || qsa_union) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel, kq_scale, il);
++    if (sel || qsa_union || qsa_bits) {
++        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel,
++                kq_scale, il, qsa_bits, qsa_start_pos, gate, &gate_applied);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+@@ -1323,10 +1378,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     }
+     cb(cur, "attn_pregate", il);
+ 
+-    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+-    cb(gate_sigmoid, "gate_sigmoid", il);
++    if (!gate_applied) {
++        ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
++        cb(gate_sigmoid, "gate_sigmoid", il);
+ 
+-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
++        cur = ggml_mul(ctx0, cur, gate_sigmoid);
++    }
+     cb(cur, "attn_gated", il);
+ 
+     cur = build_lora_mm(model.layers[il].wo, cur);
+diff --git a/tests/test-qsa-fa.cpp b/tests/test-qsa-fa.cpp
+index 3d80d64..03c0dd9 100644
+--- a/tests/test-qsa-fa.cpp
++++ b/tests/test-qsa-fa.cpp
+@@ -24,6 +24,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <chrono>
+ #include <random>
+ #include <string>
+ #include <vector>
+@@ -41,6 +42,8 @@ struct selection {
+     std::vector<int32_t>    pools;   // [kpool, n_pool]
+     std::vector<int32_t>    qsa;     // [words, n_tile], only for --shuffle
+     std::vector<ggml_fp16_t> mask;   // [n_kv, n_tokens]
++    int64_t                  mask_words = 0;
++    std::vector<uint32_t>    bits;   // [mask_words, n_tokens], --impl bits
+ };
+ 
+ // build the same inputs a real QSA layer feeds: the indexer picks per token, the pool cells, the tail
+@@ -173,6 +176,79 @@ static selection build_selection(int64_t n_kv, int64_t n_tokens, int64_t u_max,
+     return s;
+ }
+ 
++// Causal selection for --impl bits: the T queries are the last T tokens of an
++// n_kv context, each picking complete pools (kpool blocks) that end at or before
++// its position; the tail of its own incomplete block is always visible. The same
++// picks feed the legacy union path so both impls can be compared on one input.
++static selection build_selection_causal(int64_t n_kv, int64_t n_tokens, int64_t u_max,
++                                        uint32_t seed) {
++    const int64_t kpool = 4;
++    const int64_t n_pool = n_kv/kpool;
++    const int64_t n_top  = u_max/kpool;
++    const int64_t start_pos = n_kv - n_tokens;
++    const int64_t mask_words = (n_kv + 127)/128;
++
++    std::mt19937 gen(seed);
++
++    selection s;
++    s.n_top = n_top;
++    s.mask_words = mask_words;
++    s.top_k.assign(n_top*n_tokens, -1);
++    s.score.assign(n_pool*n_tokens, -INFINITY);
++    s.tail.assign((kpool - 1)*n_tokens, -1);
++    s.pools.assign(kpool*n_pool, (int32_t) n_kv);
++    s.mask.assign((size_t) n_kv*n_tokens, ggml_fp32_to_fp16(-INFINITY));
++    s.bits.assign((size_t) mask_words*n_tokens, 0u);
++
++    for (int64_t p = 0; p < n_pool; ++p) {
++        for (int64_t j = 0; j < kpool; ++j) {
++            s.pools[j + p*kpool] = (int32_t) (p*kpool + j);
++        }
++    }
++
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        const int64_t abs = start_pos + i;
++        const int64_t n_vis = (abs + 1)/kpool;          // complete pools ending at or before abs
++        const int64_t tail_start = n_vis*kpool;
++
++        std::vector<int32_t> picked;
++        for (int64_t j = 0; j < n_top && n_vis > 0; ++j) {
++            const int64_t p = ((i/4)*7 + j*3 + (i % 4)*5) % n_vis;
++            if (std::find(picked.begin(), picked.end(), (int32_t) p) != picked.end()) {
++                continue;
++            }
++            picked.push_back((int32_t) p);
++        }
++        for (size_t j = 0; j < picked.size(); ++j) {
++            const int32_t p = picked[j];
++            s.top_k[j + i*n_top] = p;
++            s.score[p + i*n_pool] = 0.0f;
++            s.bits[i*mask_words + p/32] |= 1u << (p % 32);
++        }
++        for (int64_t j = 0; j < kpool - 1; ++j) {
++            const int64_t c = tail_start + j;
++            if (c <= abs && c < n_kv) {
++                s.tail[j + i*(kpool - 1)] = (int32_t) c;
++            }
++        }
++
++        ggml_fp16_t * row = s.mask.data() + i*n_kv;
++        for (int32_t p : picked) {
++            for (int64_t r = 0; r < kpool; ++r) {
++                const int64_t c = (int64_t) p*kpool + r;
++                if (c <= abs && c < n_kv) {
++                    row[c] = ggml_fp32_to_fp16(0.0f);
++                }
++            }
++        }
++        for (int64_t c = tail_start; c <= abs && c < n_kv; ++c) {
++            row[c] = ggml_fp32_to_fp16(0.0f);
++        }
++    }
++    (void) gen;
++    return s;
++}
++
+ int main(int argc, char ** argv) {
+     int64_t n_kv     = 8192;
+     int64_t n_tokens = 64;
+@@ -180,6 +256,8 @@ int main(int argc, char ** argv) {
+     uint32_t seed    = 1234;
+     bool shuffle_ids = false;
+     bool dead_query  = false;
++    bool impl_bits   = false;
++    int  bench_iters = 0;
+     std::string backend_name = "cuda";
+ 
+     for (int i = 1; i < argc; ++i) {
+@@ -190,6 +268,13 @@ int main(int argc, char ** argv) {
+         else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc)  { backend_name = argv[++i]; }
+         else if (strcmp(argv[i], "--shuffle") == 0) { shuffle_ids = true; }
+         else if (strcmp(argv[i], "--dead-query") == 0) { dead_query = true; }
++        else if (strcmp(argv[i], "--impl") == 0 && i + 1 < argc) {
++            const std::string v = argv[++i];
++            if (v == "bits") { impl_bits = true; }
++            else if (v == "legacy") { impl_bits = false; }
++            else { fail("bad --impl"); }
++        }
++        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) { bench_iters = atoi(argv[++i]); }
+         else { fail("bad argument"); }
+     }
+     if (n_tokens % 4 != 0) {
+@@ -206,7 +291,12 @@ int main(int argc, char ** argv) {
+         backend = ggml_backend_cpu_init();
+     }
+ 
+-    const selection sel = build_selection(n_kv, n_tokens, u_max, seed, shuffle_ids, dead_query);
++    if (impl_bits && (shuffle_ids || dead_query)) {
++        fail("--impl bits does not support --shuffle / --dead-query");
++    }
++    const selection sel = impl_bits
++        ? build_selection_causal(n_kv, n_tokens, u_max, seed)
++        : build_selection(n_kv, n_tokens, u_max, seed, shuffle_ids, dead_query);
+ 
+     ggml_init_params params = { 256*1024*1024, nullptr, true };
+     ggml_context * ctx = ggml_init(params);
+@@ -225,9 +315,13 @@ int main(int argc, char ** argv) {
+     ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+     ggml_tensor * pools = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+     ggml_tensor * mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
++    ggml_tensor * bits  = impl_bits
++        ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, sel.mask_words, n_tokens) : nullptr;
+ 
+-    ggml_tensor * qsa;
+-    if (shuffle_ids) {
++    ggml_tensor * qsa = nullptr;
++    if (impl_bits) {
++        // no union: the kernel reads the bitmask and the KV cache directly
++    } else if (shuffle_ids) {
+         // pre-built union, the op reads u_max/tile_q from the union op params
+         qsa = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_QSA_UNION_WORDS(u_max, 4, kpool), n_tokens/4);
+         qsa->op_params[0] = 4;
+@@ -241,7 +335,9 @@ int main(int argc, char ** argv) {
+         ggml_set_name(tail,  "tail");
+         qsa = ggml_qsa_union(ctx, top_k, score, pools, tail, 4, u_max);
+     }
+-    ggml_set_name(qsa, "qsa");
++    if (qsa != nullptr) {
++        ggml_set_name(qsa, "qsa");
++    }
+     ggml_set_name(q0, "q");
+     ggml_set_name(k0, "k");
+     ggml_set_name(v0, "v");
+@@ -249,7 +345,10 @@ int main(int argc, char ** argv) {
+     ggml_set_name(mask, "mask");
+ 
+     ggml_tensor * dense  = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf((float) DKQ), 0.0f, 0.0f);
+-    ggml_tensor * sparse = ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, 1.0f/sqrtf((float) DKQ));
++    ggml_tensor * sparse = impl_bits
++        ? ggml_flash_attn_ext_qsa_bits(ctx, q, k, v, bits, nullptr, 1.0f/sqrtf((float) DKQ),
++                                       (int32_t) (n_kv - n_tokens))
++        : ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, 1.0f/sqrtf((float) DKQ));
+     ggml_set_name(dense, "dense");
+     ggml_set_name(sparse, "sparse");
+ 
+@@ -257,6 +356,9 @@ int main(int argc, char ** argv) {
+     ggml_build_forward_expand(gf, dense);
+     ggml_build_forward_expand(gf, sparse);
+ 
++    ggml_cgraph * gf_sparse = ggml_new_graph_custom(ctx, 4096, false);
++    ggml_build_forward_expand(gf_sparse, sparse);
++
+     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+     if (!buf) {
+         fail("alloc failed");
+@@ -280,7 +382,9 @@ int main(int argc, char ** argv) {
+ 
+         ggml_backend_tensor_set(pools, sel.pools.data(), 0, sel.pools.size()*sizeof(int32_t));
+         ggml_backend_tensor_set(mask,  sel.mask.data(),  0, sel.mask.size()*sizeof(ggml_fp16_t));
+-        if (shuffle_ids) {
++        if (impl_bits) {
++            ggml_backend_tensor_set(bits, sel.bits.data(), 0, sel.bits.size()*sizeof(uint32_t));
++        } else if (shuffle_ids) {
+             ggml_backend_tensor_set(qsa, sel.qsa.data(), 0, sel.qsa.size()*sizeof(int32_t));
+         } else {
+             ggml_backend_tensor_set(ggml_get_tensor(ctx, "top_k"), sel.top_k.data(), 0, sel.top_k.size()*sizeof(int32_t));
+@@ -311,9 +415,10 @@ int main(int argc, char ** argv) {
+     }
+     const double rel_l2 = l2_d > 0.0 ? std::sqrt(l2_e/l2_d) : 0.0;
+ 
+-    printf("test-qsa-fa: backend=%s n_kv=%lld n_tokens=%lld u_max=%lld n_top=%lld shuffle=%d dead_query=%d\n",
+-           backend_name.c_str(), (long long) n_kv, (long long) n_tokens, (long long) u_max,
+-           (long long) sel.n_top, (int) shuffle_ids, (int) dead_query);
++    printf("test-qsa-fa: backend=%s impl=%s n_kv=%lld n_tokens=%lld u_max=%lld n_top=%lld shuffle=%d dead_query=%d\n",
++           backend_name.c_str(), impl_bits ? "bits" : "legacy", (long long) n_kv,
++           (long long) n_tokens, (long long) u_max, (long long) sel.n_top,
++           (int) shuffle_ids, (int) dead_query);
+     // the PV accumulators of the MMA kernel are f16, so a different K/V summation order (union order
+     // + tails vs the dense ascending cache) shows up at the 1e-3 relative level; the cell set is exact.
+     printf("  dense vs sparse: max|d| %.3e  rel-L2 %.3e  max|ref| %.3e  outliers>2e-3 %lld  nan %lld\n",
+@@ -321,6 +426,20 @@ int main(int argc, char ** argv) {
+ 
+     bool ok = max_abs < 2e-3 && rel_l2 < 5e-3 && n_nan == 0;
+ 
++    if (bench_iters > 0) {
++        ggml_backend_graph_compute(backend, gf_sparse);
++        ggml_backend_synchronize(backend);
++        const auto t0 = std::chrono::steady_clock::now();
++        for (int it = 0; it < bench_iters; ++it) {
++            ggml_backend_graph_compute(backend, gf_sparse);
++        }
++        ggml_backend_synchronize(backend);
++        const auto t1 = std::chrono::steady_clock::now();
++        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count()/bench_iters;
++        printf("  bench: %s %.3f ms / call (%.4f ms per query)\n",
++               impl_bits ? "bits" : "legacy", ms, ms/(double) n_tokens);
++    }
++
+     if (getenv("QSA_FA_DUMP")) {
+         // brute force reference on the host for token 0, head 0 from the same inputs and mask
+         std::vector<int32_t> cells;
+-- 
+2.43.0
+

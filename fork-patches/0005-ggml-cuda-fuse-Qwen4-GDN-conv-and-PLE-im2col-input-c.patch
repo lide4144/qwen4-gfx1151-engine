@@ -1,0 +1,425 @@
+From bdcc94c92bf62eefaba0958c46e4224aebe8e069 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Fri, 4 Dec 2026 21:16:14 -0800
+Subject: [PATCH 05/42] ggml-cuda: fuse Qwen4 GDN conv and PLE im2col input
+ concat (pp8192 +6.1%)
+
+---
+ ggml/src/ggml-cuda/fusion.cu    | 84 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/im2col.cu    | 46 ++++++++++++++++++
+ ggml/src/ggml-cuda/im2col.cuh   |  5 ++
+ ggml/src/ggml-cuda/ssm-conv.cu  | 72 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ssm-conv.cuh |  5 ++
+ src/models/models.h             | 10 +++-
+ src/models/qwen4exp.cpp         | 70 ++++++++++++++++++++-------
+ 7 files changed, 273 insertions(+), 19 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0a31c21..93d2670 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -5,6 +5,7 @@
+ #include "fp8.cuh"
+ #include "gated_delta_net.cuh"
+ #include "inkling2.cuh"
++#include "im2col.cuh"
+ #include "mmq.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+@@ -1349,6 +1350,83 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
+     return a0 < b1 && b0 < a1;
+ }
+ 
++#ifdef GGML_USE_HIP
++static bool ggml_cuda_try_fuse_ssm_conv_split(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
++    const int nodes[] = { i, i + 1, i + 2 };
++    const ggml_op ops[] = { GGML_OP_CONCAT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
++    if (!ggml_can_fuse_subgraph_ext(graph, nodes, 3, ops, nodes + 2, 1)) {
++        return false;
++    }
++
++    const ggml_tensor * concat = graph->nodes[i];
++    const ggml_tensor * conv = graph->nodes[i + 1];
++    ggml_tensor * dst = graph->nodes[i + 2];
++    const ggml_tensor * state = concat->src[0];
++    const ggml_tensor * xt = concat->src[1];
++    const ggml_tensor * w = conv->src[1];
++    if (ggml_get_op_params_i32(concat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE ||
++        conv->src[0] != concat || dst->src[0] != conv || ggml_get_unary_op(dst) != GGML_UNARY_OP_SILU) {
++        return false;
++    }
++
++    const ggml_tensor * x = xt->src[0];
++    const int64_t width = w->ne[0];
++    if (width != 2 && width != 3 && width != 4 && width != 5 && width != 7 && width != 9 && width != 15) {
++        return false;
++    }
++    if (x->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
++        dst->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 ||
++        x->nb[2] % sizeof(float) != 0 || !ggml_is_contiguous(state) || !ggml_is_contiguous(w) ||
++        !ggml_is_contiguous(dst) || x->ne[3] != 1 || x->ne[0] % 128 != 0 || x->ne[0] > INT_MAX ||
++        x->ne[1] <= 32 || x->ne[1] > 32 * 65535 || x->ne[0] / 128 > 65535 ||
++        state->ne[0] != width - 1 || state->ne[1] != x->ne[0] || state->ne[2] != x->ne[2] ||
++        !ggml_are_same_shape(dst, x) || ggml_cuda_tensors_overlap(x, dst) ||
++        ggml_cuda_tensors_overlap(state, dst) || ggml_cuda_tensors_overlap(w, dst)) {
++        return false;
++    }
++
++    ggml_cuda_op_ssm_conv_split(*ctx, state, x, w, dst);
++    return true;
++}
++
++static bool ggml_cuda_try_fuse_im2col_causal_split(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
++    const int nodes[] = { i, i + 1, i + 2 };
++    const ggml_op ops[] = { GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_IM2COL };
++    if (!ggml_can_fuse_subgraph_ext(graph, nodes, 3, ops, nodes + 2, 1)) {
++        return false;
++    }
++
++    const ggml_tensor * concat = graph->nodes[i];
++    const ggml_tensor * reshape = graph->nodes[i + 1];
++    ggml_tensor * dst = graph->nodes[i + 2];
++    const ggml_tensor * xt = concat->src[1];
++    const ggml_tensor * state = concat->src[0];
++    if (ggml_get_op_params_i32(concat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE ||
++        reshape->src[0] != concat || dst->src[1] != reshape ||
++        ggml_get_op_params_i32(dst, 0) != 1 || ggml_get_op_params_i32(dst, 2) != 0 ||
++        ggml_get_op_params_i32(dst, 6) != 0) {
++        return false;
++    }
++
++    const ggml_tensor * x = xt->src[0];
++    const int dilation = ggml_get_op_params_i32(dst, 4);
++    if (dilation < 1 || dilation > 4 || state->ne[0] != 3*dilation ||
++        dst->ne[0] != 4 || dst->ne[1] != x->ne[1] || dst->ne[2] != x->ne[0]*x->ne[2] ||
++        reshape->ne[0] != concat->ne[0] || reshape->ne[1] != 1 || reshape->ne[2] != dst->ne[2] ||
++        state->ne[1] != x->ne[0] || state->ne[2] != x->ne[2] || x->ne[3] != 1 || dst->ne[3] != 1 ||
++        x->ne[0] > 32*65535 || x->ne[1] <= 32 || x->ne[1] > 32*65535 || x->ne[2] > 65535 ||
++        x->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(x) || !ggml_is_contiguous(state) || !ggml_is_contiguous(dst) ||
++        reinterpret_cast<uintptr_t>(dst->data) % alignof(float4) != 0 ||
++        ggml_cuda_tensors_overlap(x, dst) || ggml_cuda_tensors_overlap(state, dst)) {
++        return false;
++    }
++
++    ggml_cuda_op_im2col_causal_split(*ctx, state, x, dst, dilation);
++    return true;
++}
++#endif
++
+ // a dimension of src broadcasts to dst if it is 1 or equal
+ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
+     for (int d = first_dim; d < GGML_MAX_DIMS; ++d) {
+@@ -1933,6 +2011,12 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
+ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     switch (cgraph->nodes[i]->op) {
+         case GGML_OP_CONCAT:
++#ifdef GGML_USE_HIP
++            if (ggml_cuda_try_fuse_ssm_conv_split(cuda_ctx, cgraph, i) ||
++                ggml_cuda_try_fuse_im2col_causal_split(cuda_ctx, cgraph, i)) {
++                return 2;
++            }
++#endif
+             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
+                 return n;
+             }
+diff --git a/ggml/src/ggml-cuda/im2col.cu b/ggml/src/ggml-cuda/im2col.cu
+index d377f28..7d0c443 100644
+--- a/ggml/src/ggml-cuda/im2col.cu
++++ b/ggml/src/ggml-cuda/im2col.cu
+@@ -268,3 +268,49 @@ void ggml_cuda_op_im2col_3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+                            s0, s1, s2, p0, p1, p2, d0, d1, d2, stream);
+     }
+ }
++
++#ifdef GGML_USE_HIP
++template <int tile_size, int threads>
++static __global__ void im2col_causal_split_f32(
++        const float * __restrict__ state, const float * __restrict__ x, float4 * __restrict__ dst,
++        int channels, int tokens, int dilation) {
++    constexpr int max_history = 3 * 4;
++    const int t0 = blockIdx.x * tile_size;
++    const int c0 = blockIdx.y * tile_size;
++    const int seq = blockIdx.z;
++    const int history = 3 * dilation;
++    const float * past = state + size_t(seq) * channels * history;
++    const float * current = x + size_t(seq) * channels * tokens;
++
++    __shared__ float tile[tile_size + max_history][tile_size + 1];
++    for (int i = threadIdx.x; i < (tile_size + history) * tile_size; i += threads) {
++        const int t = t0 + i / tile_size - history;
++        const int c = c0 + i % tile_size;
++        if (c < channels && t < tokens) {
++            tile[i / tile_size][i % tile_size] =
++                t < 0 ? past[c * history + t + history] : current[size_t(t) * channels + c];
++        }
++    }
++    __syncthreads();
++
++    for (int i = threadIdx.x; i < tile_size * tile_size; i += threads) {
++        const int t = i % tile_size;
++        const int c = i / tile_size;
++        if (t0 + t < tokens && c0 + c < channels) {
++            // im2col output is [tap, token, channel, sequence], with four taps per token.
++            dst[(size_t(seq) * channels + c0 + c) * tokens + t0 + t] =
++                make_float4(tile[t][c], tile[t + dilation][c], tile[t + 2*dilation][c], tile[t + history][c]);
++        }
++    }
++}
++
++void ggml_cuda_op_im2col_causal_split(ggml_backend_cuda_context & ctx, const ggml_tensor * state,
++                                      const ggml_tensor * x, ggml_tensor * dst, int dilation) {
++    constexpr int tile_size = 32;
++    constexpr int threads = 256;
++    const dim3 grid((x->ne[1] + tile_size - 1) / tile_size, (x->ne[0] + tile_size - 1) / tile_size, x->ne[2]);
++    im2col_causal_split_f32<tile_size, threads><<<grid, threads, 0, ctx.stream()>>>(
++        static_cast<const float *>(state->data), static_cast<const float *>(x->data),
++        static_cast<float4 *>(dst->data), x->ne[0], x->ne[1], dilation);
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/im2col.cuh b/ggml/src/ggml-cuda/im2col.cuh
+index 2da1223..41233bf 100644
+--- a/ggml/src/ggml-cuda/im2col.cuh
++++ b/ggml/src/ggml-cuda/im2col.cuh
+@@ -4,3 +4,8 @@
+ 
+ void ggml_cuda_op_im2col(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_im2col_3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++#ifdef GGML_USE_HIP
++void ggml_cuda_op_im2col_causal_split(ggml_backend_cuda_context & ctx, const ggml_tensor * state,
++                                      const ggml_tensor * x, ggml_tensor * dst, int dilation);
++#endif
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index 0e77a3b..9f58473 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -206,3 +206,75 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
+                           out->nb[2], nc, nr, n_t, n_s, stream);
+     }
+ }
++
++#ifdef GGML_USE_HIP
++template <int K, int C_TILE, int T_TILE>
++static __global__ void ssm_conv_long_token_split_f32(
++        const float * __restrict__ state, const float * __restrict__ x,
++        const float * __restrict__ w, float * __restrict__ dst,
++        int channels, int tokens, size_t x_nb1, size_t x_nb2) {
++    constexpr int history = K - 1;
++    const int c = blockIdx.y * C_TILE + threadIdx.x;
++    const int t = blockIdx.z * T_TILE;
++    const int n = min(T_TILE, tokens - t);
++    const int seq = blockIdx.x;
++    const float * xs = x + seq * x_nb2;
++    const float * past = state + (size_t(seq) * channels + c) * history;
++    float * out = dst + (size_t(seq) * tokens + t) * channels + c;
++    const float * weight = w + c * K;
++
++    // The tile is time-major so each wave loads adjacent channels from x.
++    __shared__ float tile[T_TILE + history][C_TILE];
++#pragma unroll
++    for (int i = 0; i < T_TILE + history; ++i) {
++        const int pos = t + i - history;
++        if (pos < 0) {
++            tile[i][threadIdx.x] = past[pos + history];
++        } else if (pos < tokens) {
++            tile[i][threadIdx.x] = xs[pos * x_nb1 + c];
++        }
++    }
++
++    float taps[K];
++#pragma unroll
++    for (int j = 0; j < K; ++j) {
++        taps[j] = weight[j];
++    }
++
++    for (int i = 0; i < n; ++i) {
++        float sumf = 0.0f;
++#pragma unroll
++        for (int j = 0; j < K; ++j) {
++            sumf += tile[i + j][threadIdx.x] * taps[j];
++        }
++        sumf += 0.0f;
++        out[size_t(i) * channels] = ggml_cuda_op_silu_single(sumf);
++    }
++}
++
++void ggml_cuda_op_ssm_conv_split(ggml_backend_cuda_context & ctx, const ggml_tensor * state,
++                                 const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst) {
++    constexpr int channels_per_block = 128;
++    constexpr int tokens_per_block = 32;
++    const int channels = x->ne[0];
++    const int tokens = x->ne[1];
++    const dim3 blocks(x->ne[2], channels / channels_per_block, (tokens + tokens_per_block - 1) / tokens_per_block);
++    const auto launch = [&](auto width) {
++        ssm_conv_long_token_split_f32<decltype(width)::value, channels_per_block, tokens_per_block>
++            <<<blocks, channels_per_block, 0, ctx.stream()>>>(
++                static_cast<const float *>(state->data), static_cast<const float *>(x->data),
++                static_cast<const float *>(w->data), static_cast<float *>(dst->data),
++                channels, tokens, x->nb[1] / sizeof(float), x->nb[2] / sizeof(float));
++    };
++    switch (w->ne[0]) {
++        case 2: launch(std::integral_constant<int, 2>{}); break;
++        case 3: launch(std::integral_constant<int, 3>{}); break;
++        case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 5: launch(std::integral_constant<int, 5>{}); break;
++        case 7: launch(std::integral_constant<int, 7>{}); break;
++        case 9: launch(std::integral_constant<int, 9>{}); break;
++        case 15: launch(std::integral_constant<int, 15>{}); break;
++        default: GGML_ABORT("unsupported convolution width");
++    }
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index 8514ca8..c9752a0 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -1,3 +1,8 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
++
++#ifdef GGML_USE_HIP
++void ggml_cuda_op_ssm_conv_split(ggml_backend_cuda_context & ctx, const ggml_tensor * state,
++                                 const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst);
++#endif
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..86543c3 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3231,7 +3231,15 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * x,
+                         int64_t   state_cols,
+                         int64_t   channels,
+-                            int   il);
++                            int   il,
++                    ggml_tensor * kernel = nullptr,
++                             bool defer_store = false);
++
++        void store_conv_tail(
++             llm_graph_input_rs * inp,
++                    ggml_tensor * cache,
++                    ggml_tensor * x,
++                        int64_t   state_cols);
+ 
+         ggml_tensor * build_inp_ple(
+   const llama_memory_hybrid_idx_context * mctx_hyb);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3e26b3c..35b96f3 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1159,21 +1159,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
+     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+ 
+-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+-            conv_kernel_size - 1, conv_channels, il);
++    ggml_tensor * conv_qkv_mix = build_conv_state_at(inp, conv_states_all, qkv_mixed,
++            conv_kernel_size - 1, conv_channels, il, conv_kernel);
+ 
+     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+-    cb(conv_output_silu, "conv_output_silu", il);
+-
+-    ggml_tensor * conv_qkv_mix = conv_output_silu;
+-
+     int64_t nb1_qkv = ggml_row_size(conv_qkv_mix->type, conv_channels);
+ 
+     // Extract the convolved Q, K, V from conv_output
+@@ -1430,9 +1422,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+         ggml_tensor *        x,
+         int64_t              state_cols,
+         int64_t              channels,
+-        int                  il) {
++        int                  il,
++        ggml_tensor *        kernel,
++        bool                 defer_store) {
++    auto convolve = [&](ggml_tensor * input) {
++        if (!kernel) {
++            return input;
++        }
++        ggml_tensor * output = ggml_ssm_conv(ctx0, input, kernel);
++        cb(output, "conv_output_raw", il);
++        output = ggml_silu(ctx0, output);
++        cb(output, "conv_output_silu", il);
++        return output;
++    };
++
+     if (cparams.rs_replay) {
+-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
++        return convolve(build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il));
+     }
+ 
+     const int64_t n_seqs    = ubatch.n_seqs;
+@@ -1450,11 +1455,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
+     cb(state, "conv_state_at", il);
+ 
+-    ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
++    ggml_tensor * xt = ggml_transpose(ctx0, x);
++    ggml_tensor * conv_input = ggml_concat(ctx0, state, xt, 0);
+ 
+-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
++    if (kernel && cparams.n_rs_seq == 0 && x->ne[1] > 32 && x->ne[1] >= state_cols) {
++        ggml_tensor * output = convolve(conv_input);
++        // The long convolution can read the cache directly. Store the tail only after it finishes.
++        ggml_build_forward_expand(gf, output);
++        store_conv_tail(inp, conv_states_all, x, state_cols);
++        return output;
++    }
+ 
+-    return conv_input;
++    if (!defer_store) {
++        build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
++    }
++    return convolve(conv_input);
++}
++
++void llama_model_qwen4exp::graph::store_conv_tail(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        cache,
++        ggml_tensor *        x,
++        int64_t              state_cols) {
++    const size_t row_size = cache->nb[1];
++    ggml_tensor * tail = ggml_view_3d(ctx0, x, x->ne[0], state_cols, x->ne[2],
++            x->nb[1], x->nb[2], (x->ne[1] - state_cols)*x->nb[1]);
++    ggml_tensor * cell = ggml_view_2d(ctx0, cache, cache->ne[0], x->ne[2],
++            row_size, inp->mctx->get_head()*row_size);
++    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, tail), cell));
+ }
+ 
+ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+@@ -1533,15 +1561,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+ 
+     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+-            hist, hc_dim, il);
++    ggml_tensor * ple_state = inp->mctx->get_p_l(il);
++    ggml_tensor * ple_input = ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs);
++    const bool defer_store = !cparams.rs_replay && cparams.n_rs_seq == 0 && n_seq_tokens > 32 &&
++        n_seq_tokens >= hist && kern == 4 && dil > 0 && dil <= 4;
++    ggml_tensor * padded = build_conv_state_at(inp, ple_state, ple_input, hist, hc_dim, il, nullptr, defer_store);
+ 
+     ggml_tensor * w = model.layers[il].ple_conv1d;
+ 
+     ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+     ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+     ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
++    if (defer_store) {
++        ggml_build_forward_expand(gf, im);
++        store_conv_tail(inp, ple_state, ple_input, hist);
++    }
+     ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+     ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+     y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+-- 
+2.43.0
+

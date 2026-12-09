@@ -1,0 +1,101 @@
+From 5510d85d6a4b34c4b0427a4fa7aab2b06e5e5cf5 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Mon, 7 Dec 2026 15:40:02 -0800
+Subject: [PATCH 27/42] ggml: fix MTP under fused attention projection (Q8_0
+ draft graph) + draft-vocabulary shortlist default on (MTP +10-22% lossless)
+
+---
+ src/models/qwen4exp.cpp | 63 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 59 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 4a63831..1796952 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -644,7 +644,31 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Draft-only vocabulary shortlist: the MTP head proposes from the leading
++    // rows of the (shared) target head and the target verifies with the full
++    // head, so this changes proposal traffic only, never the accepted
++    // distribution.  The logits keep the full vocabulary shape with -inf on the
++    // excluded rows, so the samplers and the backend sampling path are
++    // untouched.  LLAMA_QWEN4_MTP_SHORTLIST=<rows> overrides the default, 0 disables it.
++    {
++        static const int64_t n_shortlist = []() {
++            const char * env = std::getenv("LLAMA_QWEN4_MTP_SHORTLIST");
++            // 98304 rows is 40% of the vocabulary and covers ASCII, code and the common
++            // CJK range; the remainder is padded with -inf so only the draft sampler sees it
++            return env ? (int64_t) std::atoll(env) : (int64_t) 98304;
++        }();
++        if (n_shortlist > 0 && n_shortlist < model.output->ne[1]) {
++            ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_shortlist,
++                    model.output->nb[1], 0);
++            cur = build_lora_mm(w, cur);
++            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
++                    model.output->ne[1] - n_shortlist, cur->ne[1]);
++            pad = ggml_fill(ctx0, pad, -INFINITY);
++            cur = ggml_concat(ctx0, cur, pad, 0);
++        } else {
++            cur = build_lora_mm(model.output, cur);
++        }
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -735,7 +759,31 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Draft-only vocabulary shortlist: the MTP head proposes from the leading
++    // rows of the (shared) target head and the target verifies with the full
++    // head, so this changes proposal traffic only, never the accepted
++    // distribution.  The logits keep the full vocabulary shape with -inf on the
++    // excluded rows, so the samplers and the backend sampling path are
++    // untouched.  LLAMA_QWEN4_MTP_SHORTLIST=<rows> overrides the default, 0 disables it.
++    {
++        static const int64_t n_shortlist = []() {
++            const char * env = std::getenv("LLAMA_QWEN4_MTP_SHORTLIST");
++            // 98304 rows is 40% of the vocabulary and covers ASCII, code and the common
++            // CJK range; the remainder is padded with -inf so only the draft sampler sees it
++            return env ? (int64_t) std::atoll(env) : (int64_t) 98304;
++        }();
++        if (n_shortlist > 0 && n_shortlist < model.output->ne[1]) {
++            ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_shortlist,
++                    model.output->nb[1], 0);
++            cur = build_lora_mm(w, cur);
++            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
++                    model.output->ne[1] - n_shortlist, cur->ne[1]);
++            pad = ggml_fill(ctx0, pad, -INFINITY);
++            cur = ggml_concat(ctx0, cur, pad, 0);
++        } else {
++            cur = build_lora_mm(model.output, cur);
++        }
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -1129,8 +1177,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &qsa_union) : nullptr;
+ 
+     const llama_rope_params rope_params = model.get_rope_params(cparams, il);
+-    const bool fused = qwen4_attn_proj_fused_enabled(hparams, cparams, rope_params, cur,
+-            model.dev_layer(il));
++    // the fused projection only decodes Q4_K/Q6_K weights; an all-Q8_0 sidecar (the
++    // MTP draft block) must keep the plain mul_mat path or the scheduler has no
++    // backend for the op
++    const auto fused_weight = [](const ggml_tensor * w) {
++        return w && (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K);
++    };
++    const bool fused = fused_weight(model.layers[il].wq) && fused_weight(model.layers[il].wk) &&
++        fused_weight(model.layers[il].wv) &&
++        qwen4_attn_proj_fused_enabled(hparams, cparams, rope_params, cur, model.dev_layer(il));
+ 
+     ggml_tensor * Qcur  = nullptr;
+     ggml_tensor * gate  = nullptr;
+-- 
+2.43.0
+

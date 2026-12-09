@@ -1,0 +1,719 @@
+From e2a9329a8bd3bf70c19b116175a6bd6e8af1e4a5 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 04:52:20 -0800
+Subject: [PATCH 33/42] ggml-cuda: fused GDN projection+4-tap conv+SiLU op
+ (value-exact; pp8192 +2.4%, 16K +4.8%, 32K +4.2%)
+
+---
+ ggml/include/ggml.h                   |  23 ++
+ ggml/src/ggml-cpu/ggml-cpu.cpp        |   3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu       |  15 ++
+ ggml/src/ggml-cuda/qwen4-dense-lt.cuh |   4 +
+ ggml/src/ggml-cuda/qwen4-gdn-conv.cu  | 322 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qwen4-gdn-conv.cuh |  25 ++
+ ggml/src/ggml.c                       |  47 +++-
+ src/models/qwen4exp.cpp               | 115 ++++++++-
+ 8 files changed, 547 insertions(+), 7 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/qwen4-gdn-conv.cu
+ create mode 100644 ggml/src/ggml-cuda/qwen4-gdn-conv.cuh
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 960c1e7..a3f8787 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -438,6 +438,7 @@ extern "C" {
+         GGML_OP_SIGMOID_BACK,
+         GGML_OP_MOE_FFN_QWEN4,
+         GGML_OP_QWEN4_ATTN_PROJ,
++        GGML_OP_QWEN4_GDN_CONV,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -1397,6 +1398,28 @@ extern "C" {
+             float                 theta,
+             float                 eps);
+ 
++    // Fused Qwen4 GDN projection + 4-tap causal conv + SiLU epilogue (gfx1151):
++    //   x      [n_embd, n_tokens*n_seqs] F32 hidden input
++    //   w      [n_embd, channels + n_z] the attn_qkv_gate weight (Q4_K/Q6_K, F16 shadow)
++    //   conv_w [d_conv, channels] conv kernel
++    //   hist   [ (d_conv-1)*channels, n_seqs] F32 gathered conv-state rows (read)
++    //   cache  [ (d_conv-1)*channels, cells] F32 persistent conv cells (tail written)
++    //   z_out  [n_z, n_tokens*n_seqs] F32, written in place (the caller's z)
++    // returns the convolved q/k/v rows [channels, n_tokens, n_seqs] F32, after SiLU
++    GGML_API struct ggml_tensor * ggml_qwen4_gdn_conv(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * conv_w,
++            struct ggml_tensor  * hist,
++            struct ggml_tensor  * cache,
++            struct ggml_tensor  * z_out,
++            int64_t               channels,
++            int64_t               n_z,
++            int64_t               n_tokens,
++            int64_t               n_seqs,
++            int64_t               head);
++
+     GGML_API struct ggml_tensor * ggml_moe_ffn_qwen4(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * cur,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 5f443b0..a6cdfac 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -571,6 +571,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_QWEN4_ATTN_PROJ:
+             // fused attention projection: WMMA epilogue kernel, gfx1151 only
+             return false;
++        case GGML_OP_QWEN4_GDN_CONV:
++            // fused GDN projection + conv epilogue: gfx1151 only
++            return false;
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_GATED_LINEAR_ATTN:
+         case GGML_OP_RWKV_WKV7:
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 218314f..7ec07d6 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2,6 +2,7 @@
+ #include "moe-i4r.cuh"
+ #include "moe-lds.cuh"
+ #include "qwen4-attn-proj.cuh"
++#include "qwen4-gdn-conv.cuh"
+ #include <unordered_set>
+ #include "ggml-cuda.h"
+ #include "ggml-cpp.h"
+@@ -1291,6 +1292,10 @@ static const void * ggml_backend_cuda_qwen4_dense_shadow(const ggml_tensor * w,
+     return it == ctx->qwen4_dense_shadow.end() ? nullptr : ggml_backend_buffer_get_base(it->second.get());
+ }
+ 
++const void * ggml_cuda_qwen4_dense_shadow_data(const ggml_tensor * w, int device) {
++    return ggml_backend_cuda_qwen4_dense_shadow(w, device);
++}
++
+ static std::unordered_map<const void *, void *> & ggml_backend_cuda_qwen4_attn_proj_shadows() {
+     static std::unordered_map<const void *, void *> shadows;
+     return shadows;
+@@ -3504,6 +3509,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                 }
+             } break;
+ #if defined(GGML_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
++        case GGML_OP_QWEN4_GDN_CONV:
++            if (!ggml_cuda_qwen4_gdn_conv(ctx, dst)) {
++                GGML_ABORT("Qwen4 fused GDN conv is unavailable on this device");
++            }
++            break;
+         case GGML_OP_QWEN4_ATTN_PROJ:
+             if (!ggml_cuda_qwen4_attn_proj(ctx, dst)) {
+                 GGML_ABORT("Qwen4 fused attention projection is unavailable on this device");
+@@ -4982,6 +4992,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+ #ifdef GGML_USE_HIP
+         case GGML_OP_QWEN4_ATTN_PROJ:
+             return ggml_cuda_qwen4_attn_proj_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
++        case GGML_OP_QWEN4_GDN_CONV:
++            return ggml_cuda_qwen4_gdn_conv_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
+ #endif
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+@@ -5663,6 +5675,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_qwen4_attn_proj_shadow_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_attn_proj_shadow_prepare;
+     }
++    if (strcmp(name, "ggml_backend_qwen4_gdn_conv_device_ok") == 0) {
++        return (void *)ggml_cuda_qwen4_gdn_conv_device_ok;
++    }
+ #endif
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+diff --git a/ggml/src/ggml-cuda/qwen4-dense-lt.cuh b/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
+index c8c9451..8a433c7 100644
+--- a/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
++++ b/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
+@@ -26,4 +26,8 @@ bool ggml_backend_cuda_qwen4_weights_tensor(const ggml_tensor * t, int device);
+ // data and whether w0's rows are the first half of the merged rows.
+ bool ggml_cuda_qwen4_se_gate_up_merged(const ggml_tensor * w0, const ggml_tensor * w1,
+         const void ** merged_data, bool * w0_first);
++
++// F16 shadow of an attn_qkv_gate weight built at load time (prepared by
++// ggml_backend_qwen4_dense_shadow_prepare); nullptr when it was not prepared.
++const void * ggml_cuda_qwen4_dense_shadow_data(const ggml_tensor * w, int device);
+ #endif
+diff --git a/ggml/src/ggml-cuda/qwen4-gdn-conv.cu b/ggml/src/ggml-cuda/qwen4-gdn-conv.cu
+new file mode 100644
+index 0000000..172d509
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-gdn-conv.cu
+@@ -0,0 +1,322 @@
++// Fused Qwen4 GDN projection + conv + SiLU epilogue (gfx1151).
++//
++// The projection half is exactly the path ggml_backend_cuda_qwen4_dense_shadow_gemm already
++// takes for blk.N.attn_qkv_gate.weight: dequantized F16 weight shadow -> hipBLASLt F16 GEMM
++// (F16 output) -> the caller's F32 convert. Here the convert and everything downstream is
++// replaced by the epilogue below, which reads the F16 projection in registers:
++//
++//   out[t][c] = silu( sum_j y[t - (K-1) + j][c] * w[j][c] )      (q/k/v channels)
++//   z[t][c]   = y[t][n_qkv + c]                                   (F32; the F16 -> F32 convert)
++//
++// The conv history for t < K-1 comes from the same gathered conv-state rows the unfused
++// graph concatenates in front of the projection, and the new tail is written back into the
++// persistent cache cell. Both are done in separate kernels so a tail write can never race
++// the history read of the same cell.
++#include "qwen4-gdn-conv.cuh"
++
++#include "qwen4-dense-lt.cuh"
++
++#include "convert.cuh"
++
++#include "ggml.h"
++#include "ggml-cuda.h"
++#include "unary.cuh"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++static constexpr int QGC_THREADS = 128;
++static constexpr int QGC_VEC     = 8;
++static constexpr int QGC_TOK     = 16;
++
++// conv + silu over the F16 projection. One block covers QGC_THREADS * QGC_VEC channels of
++// one strip of QGC_TOK tokens; each thread keeps the d_conv-tap window of its channels in
++// registers, so every projection value is read exactly once (the unfused path reads the
++// F32 projection once for the convert and once for the conv).
++template <int d_conv>
++__global__ void qwen4_gdn_conv_silu_f16(
++        const __half * __restrict__ y,    // [rows, P] F16 projection
++        const float  * __restrict__ w,    // [d_conv, channels] F32 conv kernel
++        const float  * __restrict__ hist, // [channels, d_conv-1, n_seqs], seq stride hist_nb1
++        float        * __restrict__ out,  // [T, channels, n_seqs]
++        const int rows, const int channels, const int T, const int hist_nb1) {
++    const int s = blockIdx.z;
++    const int c = (blockIdx.x * QGC_THREADS + threadIdx.x) * QGC_VEC;
++    if (c >= channels) {
++        return;
++    }
++    const int t0 = blockIdx.y * QGC_TOK;
++    const int nt = min(QGC_TOK, T - t0);
++    if (nt <= 0) {
++        return;
++    }
++
++    const float * wp = w + (size_t) c * d_conv;
++    float wv[d_conv][QGC_VEC];
++#pragma unroll
++    for (int i = 0; i < QGC_VEC; ++i) {
++#pragma unroll
++        for (int j = 0; j < d_conv; ++j) {
++            wv[j][i] = wp[i * d_conv + j];
++        }
++    }
++
++    // window[j] = projection row (token - (d_conv-1) + j) of these channels
++    const auto load_row = [&](int tc, float dst[QGC_VEC]) {
++        if (tc >= 0) {
++            const __half2 * p = reinterpret_cast<const __half2 *>(
++                    y + ((size_t) (s * T + tc)) * rows + c);
++#pragma unroll
++            for (int i = 0; i < QGC_VEC / 2; ++i) {
++                const float2 f = __half22float2(p[i]);
++                dst[2 * i]     = f.x;
++                dst[2 * i + 1] = f.y;
++            }
++        } else {
++            // history cell: element (k, ch, s) at k + ch*(d_conv-1) + s*hist_nb1
++            const int k = tc + (d_conv - 1);
++            const float * hp = hist + (size_t) k + (size_t) c * (d_conv - 1) + (size_t) s * hist_nb1;
++#pragma unroll
++            for (int i = 0; i < QGC_VEC; ++i) {
++                dst[i] = hp[(size_t) i * (d_conv - 1)];
++            }
++        }
++    };
++
++    float win[d_conv][QGC_VEC];
++#pragma unroll
++    for (int j = 0; j < d_conv; ++j) {
++        load_row(t0 - (d_conv - 1) + j, win[j]);
++    }
++
++    for (int tt = 0; tt < nt; ++tt) {
++        float acc[QGC_VEC];
++#pragma unroll
++        for (int i = 0; i < QGC_VEC; ++i) {
++            acc[i] = 0.0f;
++        }
++        // same accumulation order as ssm_conv_f32 / ssm_conv_long_token_f32
++#pragma unroll
++        for (int j = 0; j < d_conv; ++j) {
++#pragma unroll
++            for (int i = 0; i < QGC_VEC; ++i) {
++                acc[i] = fmaf(win[j][i], wv[j][i], acc[i]);
++            }
++        }
++
++        float * op = out + ((size_t) s * T + t0 + tt) * channels + c;
++#pragma unroll
++        for (int i = 0; i < QGC_VEC; i += 4) {
++            *reinterpret_cast<float4 *>(op + i) = make_float4(
++                    ggml_cuda_op_silu_single(acc[i    ]),
++                    ggml_cuda_op_silu_single(acc[i + 1]),
++                    ggml_cuda_op_silu_single(acc[i + 2]),
++                    ggml_cuda_op_silu_single(acc[i + 3]));
++        }
++
++        if (tt + 1 < nt) {
++#pragma unroll
++            for (int j = 0; j < d_conv - 1; ++j) {
++#pragma unroll
++                for (int i = 0; i < QGC_VEC; ++i) {
++                    win[j][i] = win[j + 1][i];
++                }
++            }
++            load_row(t0 + tt + 1, win[d_conv - 1]);
++        }
++    }
++}
++
++// F16 -> F32 of the z rows (the ggml_cast the unfused graph pays for the whole projection)
++__global__ void qwen4_gdn_z_convert_f16(
++        const __half * __restrict__ y, // [rows, P]
++        float        * __restrict__ z, // [n_z, P]
++        const int rows, const int n_z, const int n_qkv, const int P) {
++    const int c = (blockIdx.x * QGC_THREADS + threadIdx.x) * QGC_VEC;
++    const int p = blockIdx.y;
++    if (c >= n_z || p >= P) {
++        return;
++    }
++    const __half2 * src = reinterpret_cast<const __half2 *>(
++            y + ((size_t) p) * rows + n_qkv + c);
++    float2 * dst = reinterpret_cast<float2 *>(z + ((size_t) p) * n_z + c);
++#pragma unroll
++    for (int i = 0; i < QGC_VEC / 2; ++i) {
++        dst[i] = __half22float2(src[i]);
++    }
++}
++
++// store the last d_conv-1 projection rows of every sequence into its persistent conv cell
++template <int d_conv>
++__global__ void qwen4_gdn_conv_tail_f16(
++        const __half * __restrict__ y, // [rows, P]
++        float        * __restrict__ cache,
++        const int rows, const int channels, const int T, const int head, const int cache_nb1) {
++    const int c = blockIdx.x * QGC_THREADS + threadIdx.x;
++    const int s = blockIdx.y;
++    if (c >= channels) {
++        return;
++    }
++    float * cell = cache + (size_t) (head + s) * cache_nb1 + (size_t) c * (d_conv - 1);
++#pragma unroll
++    for (int k = 0; k < d_conv - 1; ++k) {
++        cell[k] = __half2float(y[((size_t) (s * T + T - (d_conv - 1) + k)) * rows + c]);
++    }
++}
++
++bool ggml_cuda_qwen4_gdn_conv_supported(int cc, const ggml_tensor * op) {
++    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
++        return false;
++    }
++    const ggml_tensor * x     = op->src[0];
++    const ggml_tensor * w     = op->src[1];
++    const ggml_tensor * cw    = op->src[2];
++    const ggml_tensor * hist  = op->src[3];
++    const ggml_tensor * cache = op->src[4];
++    const ggml_tensor * zout  = op->src[5];
++    if (!x || !w || !cw || !hist || !cache || !zout) {
++        return false;
++    }
++    if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || op->ne[0] != cw->ne[1]) {
++        return false;
++    }
++    const bool weight_ok = (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K) &&
++        w->ne[2] == 1 && w->ne[3] == 1 && !w->view_src && ggml_is_contiguous(w);
++    const bool out_ok = x->type == GGML_TYPE_F32 && x->ne[2] == 1 && x->ne[3] == 1 &&
++        ggml_is_contiguous(x) && w->ne[0] == x->ne[0];
++    const bool conv_ok = cw->type == GGML_TYPE_F32 && cw->ne[0] == 4 && cw->ne[2] == 1 &&
++        cw->ne[3] == 1 && ggml_is_contiguous(cw);
++    const bool side_ok = hist->type == GGML_TYPE_F32 && hist->ne[0] == 3 * cw->ne[1] &&
++        hist->ne[1] >= 1 && hist->ne[2] == 1 && hist->ne[3] == 1 &&
++        cache->type == GGML_TYPE_F32 && cache->ne[0] == hist->ne[0] && cache->ne[2] == 1 &&
++        cache->ne[3] == 1 && zout->type == GGML_TYPE_F32 && zout->ne[0] >= 1 &&
++        zout->ne[1] == x->ne[1] && ggml_is_contiguous(zout);
++    return weight_ok && out_ok && conv_ok && side_ok;
++}
++
++extern "C" int ggml_cuda_qwen4_gdn_conv_device_ok() {
++    const int device = ggml_cuda_get_device();
++    if (!ggml_cuda_qwen4_dense_lt_enabled() || !ggml_cuda_qwen4_dense_lt_device(device)) {
++        return 0;
++    }
++    return 1;
++}
++
++bool ggml_cuda_qwen4_gdn_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x     = dst->src[0];
++    const ggml_tensor * w     = dst->src[1];
++    const ggml_tensor * cw    = dst->src[2];
++    const ggml_tensor * hist  = dst->src[3];
++    const ggml_tensor * cache = dst->src[4];
++    const ggml_tensor * zout  = dst->src[5];
++
++    const int32_t * op = (const int32_t *) dst->op_params;
++    const int64_t channels = op[0];
++    const int64_t n_qkv    = op[1];
++    const int64_t n_z      = op[2];
++    const int64_t n_tok    = op[3];
++    const int64_t n_seqs   = op[4];
++    const int64_t head     = op[5];
++
++    const int64_t K      = x->ne[0];
++    const int64_t P      = x->ne[1];
++    const int64_t rows   = n_qkv + n_z;
++    const int64_t N      = w->ne[1];
++
++    if (rows != N || channels != cw->ne[1] || n_tok * n_seqs != P || n_qkv != channels) {
++        GGML_ABORT("%s: inconsistent fused GDN conv shape\n", __func__);
++    }
++
++    const void * shadow = ggml_cuda_qwen4_dense_shadow_data(w, ctx.device);
++    if (!shadow) {
++        GGML_ABORT("%s: the F16 shadow of %s is missing (LLAMA_HIP_QWEN4_DENSE_SHADOW/_QKV)\n",
++                __func__, w->name);
++    }
++
++    ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t) K * P);
++    ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, x_f16.get(), (size_t) K * P, ctx.stream());
++
++    ggml_cuda_pool_alloc<half> y_f16(ctx.pool(), (size_t) rows * P);
++    if (!ggml_cuda_qwen4_dense_lt_gemm(ctx.device, shadow, x_f16.get(), y_f16.get(),
++            rows, K, P, /*out_f32 =*/ false, ctx.stream(), /*in_f16 =*/ true)) {
++        GGML_ABORT("%s: hipBLASLt GEMM failed (rows=%lld K=%lld P=%lld)\n", __func__,
++                (long long) rows, (long long) K, (long long) P);
++    }
++
++    static const bool check = []() {
++        const char * v = getenv("LLAMA_HIP_QWEN4_GDN_CONV_CHECK");
++        return v && v[0] == '1';
++    }();
++    if (check) {
++        // reference: the standalone MUL_MAT handoff (F32 output) for the same weight/token
++        ggml_cuda_pool_alloc<float> y_ref(ctx.pool(), (size_t) rows * P);
++        if (!ggml_cuda_qwen4_dense_lt_gemm(ctx.device, shadow, x_f16.get(), y_ref.get(),
++                rows, K, P, /*out_f32 =*/ true, ctx.stream(), /*in_f16 =*/ true)) {
++            GGML_ABORT("%s: reference GEMM failed\n", __func__);
++        }
++        std::vector<half>  h_y((size_t) rows * P);
++        std::vector<float> h_ref((size_t) rows * P);
++        CUDA_CHECK(cudaMemcpyAsync(h_y.data(), y_f16.get(), (size_t) rows * P * sizeof(half),
++                cudaMemcpyDeviceToHost, ctx.stream()));
++        CUDA_CHECK(cudaMemcpyAsync(h_ref.data(), y_ref.get(), (size_t) rows * P * sizeof(float),
++                cudaMemcpyDeviceToHost, ctx.stream()));
++        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++        double max_abs = 0.0, max_rel = 0.0, sum_abs = 0.0;
++        int64_t idx = 0;
++        for (int64_t i = 0; i < (int64_t) rows * P; ++i) {
++            const double a = (double) __half2float(h_y[i]);
++            const double b = (double) h_ref[i];
++            const double d = fabs(a - b);
++            if (d > max_abs) {
++                max_abs = d;
++                idx = i;
++            }
++            const double r = fabs(b) > 1e-6 ? d / fabs(b) : 0.0;
++            if (r > max_rel) {
++                max_rel = r;
++            }
++            sum_abs += d;
++        }
++        fprintf(stderr, "qwen4-gdn-conv: GEMM handoff check: max_abs=%.6g max_rel=%.6g mean_abs=%.6g"
++                " at (row=%lld, token=%lld) f16=%.6f ref=%.6f\n", max_abs, max_rel,
++                sum_abs / (double) ((int64_t) rows * P), (long long) (idx % rows),
++                (long long) (idx / rows), (double) __half2float(h_y[idx]), (double) h_ref[idx]);
++        fflush(stderr);
++    }
++
++    const int hist_nb1  = (int) (hist->nb[1] / sizeof(float));
++    const int cache_nb1 = (int) (cache->nb[1] / sizeof(float));
++
++    {
++        const dim3 grid((unsigned) ((channels + QGC_THREADS * QGC_VEC - 1) / (QGC_THREADS * QGC_VEC)),
++                (unsigned) ((n_tok + QGC_TOK - 1) / QGC_TOK), (unsigned) n_seqs);
++        qwen4_gdn_conv_silu_f16<4><<<grid, QGC_THREADS, 0, ctx.stream()>>>(
++                y_f16.get(), (const float *) cw->data, (const float *) hist->data,
++                (float *) dst->data, (int) rows, (int) channels, (int) n_tok, hist_nb1);
++        CUDA_CHECK(cudaGetLastError());
++    }
++    {
++        const dim3 grid((unsigned) ((n_z + QGC_THREADS * QGC_VEC - 1) / (QGC_THREADS * QGC_VEC)),
++                (unsigned) P, 1);
++        qwen4_gdn_z_convert_f16<<<grid, QGC_THREADS, 0, ctx.stream()>>>(
++                y_f16.get(), (float *) zout->data, (int) rows, (int) n_z, (int) n_qkv, (int) P);
++        CUDA_CHECK(cudaGetLastError());
++    }
++    {
++        const dim3 grid((unsigned) ((channels + QGC_THREADS - 1) / QGC_THREADS), (unsigned) n_seqs, 1);
++        qwen4_gdn_conv_tail_f16<4><<<grid, QGC_THREADS, 0, ctx.stream()>>>(
++                y_f16.get(), (float *) cache->data, (int) rows, (int) channels, (int) n_tok,
++                (int) head, cache_nb1);
++        CUDA_CHECK(cudaGetLastError());
++    }
++
++    static const bool logged = (fprintf(stderr, "qwen4-gdn-conv: fused GDN conv active\n"), true);
++    GGML_UNUSED(logged);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/qwen4-gdn-conv.cuh b/ggml/src/ggml-cuda/qwen4-gdn-conv.cuh
+new file mode 100644
+index 0000000..7ae9247
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-gdn-conv.cuh
+@@ -0,0 +1,25 @@
++// Fused Qwen4 GDN (linear-attention) projection + 4-tap causal conv + SiLU + z convert
++// for gfx1151.
++//
++// The projection is the same hipBLASLt F16 GEMM the plain MUL_MAT already runs for
++// blk.N.attn_qkv_gate.weight (ggml_cuda_qwen4_dense_shadow_gemm), only here its F16 output
++// stays in a private buffer: the epilogue reads it in registers and writes the convolved
++// q/k/v rows (F32, the layout ggml_ssm_conv produces) plus the F32 z rows. This removes the
++// F16 -> F32 convert of the whole [12288 x P] projection, the concat of the conv history and
++// the separate ssm_conv kernel.
++#pragma once
++
++#include "common.cuh"
++
++struct ggml_backend_cuda_context;
++struct ggml_tensor;
++
++// true when the fused op can run on this device for this op
++bool ggml_cuda_qwen4_gdn_conv_supported(int cc, const ggml_tensor * op);
++
++// graph-side capability query (1 when the backend device is gfx1151 and the hipBLASLt
++// dense path is enabled)
++extern "C" int ggml_cuda_qwen4_gdn_conv_device_ok();
++
++// run GGML_OP_QWEN4_GDN_CONV
++bool ggml_cuda_qwen4_gdn_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 3c244e1..2f7fe29 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1122,9 +1122,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+     "MOE_FFN_QWEN4",
+     "QWEN4_ATTN_PROJ",
++    "QWEN4_GDN_CONV",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1244,9 +1245,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+     "moe_ffn_qwen4(x, router, up, gate, down, up_b, gate_b, down_b)",
+     "qwen4_attn_proj_fused(x, wq, wk, q_norm, k_norm, pos, gate, k)",
++    "qwen4_gdn_conv(x, w, conv_w, hist, cache, z)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
++static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -3555,6 +3557,47 @@ struct ggml_tensor * ggml_qwen4_attn_proj_fused(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_qwen4_gdn_conv(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * w,
++        struct ggml_tensor  * conv_w,
++        struct ggml_tensor  * hist,
++        struct ggml_tensor  * cache,
++        struct ggml_tensor  * z_out,
++        int64_t               channels,
++        int64_t               n_z,
++        int64_t               n_tokens,
++        int64_t               n_seqs,
++        int64_t               head) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_matrix(x));
++    GGML_ASSERT(w->ne[0] == x->ne[0] && w->ne[1] == channels + n_z);
++    GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->ne[0] == 4 && conv_w->ne[1] == channels);
++    GGML_ASSERT(hist->type == GGML_TYPE_F32 && hist->ne[0] == 3*channels);
++    GGML_ASSERT(cache->type == GGML_TYPE_F32 && cache->ne[0] == hist->ne[0]);
++    GGML_ASSERT(z_out->type == GGML_TYPE_F32 && z_out->ne[0] == n_z && z_out->ne[1] == x->ne[1]);
++    GGML_ASSERT(x->ne[1] == n_tokens*n_seqs);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels, n_tokens, n_seqs);
++    result->op     = GGML_OP_QWEN4_GDN_CONV;
++    result->src[0] = x;
++    result->src[1] = w;
++    result->src[2] = conv_w;
++    result->src[3] = hist;
++    result->src[4] = cache;
++    result->src[5] = z_out;
++
++    int32_t * op = (int32_t *) result->op_params;
++    memset(op, 0, GGML_MAX_OP_PARAMS);
++    op[0] = (int32_t) channels;
++    op[1] = (int32_t) channels;   // n_qkv rows of the projection
++    op[2] = (int32_t) n_z;
++    op[3] = (int32_t) n_tokens;
++    op[4] = (int32_t) n_seqs;
++    op[5] = (int32_t) head;
++    return result;
++}
++
+ struct ggml_tensor * ggml_moe_ffn_qwen4(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * cur,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8fb7ec4..70af712 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1310,6 +1310,75 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     return cur;
+ }
+ 
++// Fused GDN projection + conv (GGML_OP_QWEN4_GDN_CONV): the op runs the same F16
++// hipBLASLt GEMM the plain MUL_MAT takes for attn_qkv_gate, keeps the projection in F16 and
++// writes the convolved q/k/v rows + the F32 z directly, so the [12288 x P] F32 projection,
++// its F16->F32 convert and the concat of the conv history never reach DRAM.
++// gfx1151 only; LLAMA_HIP_QWEN4_GDN_CONV=0 restores the mul_mat + concat + ssm_conv graph.
++static bool qwen4_gdn_conv_fused_enabled(const llama_hparams & hparams, const llama_cparams & cparams,
++        const llama_ubatch & ubatch, const ggml_tensor * cur, const ggml_tensor * w,
++        const ggml_tensor * conv_kernel, ggml_backend_dev_t dev, int64_t conv_channels) {
++    static const bool enabled = []() {
++        const char * v = std::getenv("LLAMA_HIP_QWEN4_GDN_CONV");
++        if (v && v[0] == '0') {
++            return false;
++        }
++        // the op consumes the load-time F16 shadow of the weight
++        const char * sh = std::getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW");
++        const char * qk = std::getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW_QKV");
++        const char * lt = std::getenv("LLAMA_HIP_QWEN4_DENSE_LT");
++        return !(sh && sh[0] == '0') && !(qk && qk[0] == '0') && !(lt && lt[0] == '0');
++    }();
++    const auto dbg = [&](const char * why) {
++        static const bool on = std::getenv("LLAMA_HIP_QWEN4_GDN_CONV_DEBUG") != nullptr;
++        if (on) {
++            LLAMA_LOG_INFO("%s: fused GDN conv declined (%s): cur=%s ne=[%lld,%lld] w=%s ne=[%lld,%lld]"
++                    " conv_channels=%lld seq_tokens=%lld ntokens=%lld nseqs=%lld\n", __func__, why,
++                    ggml_type_name(cur ? cur->type : GGML_TYPE_COUNT),
++                    (long long) (cur ? cur->ne[0] : -1), (long long) (cur ? cur->ne[1] : -1),
++                    ggml_type_name(w ? w->type : GGML_TYPE_COUNT),
++                    (long long) (w ? w->ne[0] : -1), (long long) (w ? w->ne[1] : -1),
++                    (long long) conv_channels, (long long) ubatch.n_seq_tokens,
++                    (long long) ubatch.n_tokens, (long long) ubatch.n_seqs);
++        }
++        return false;
++    };
++    if (!enabled || !cur || !w || !conv_kernel || !dev) {
++        return dbg("disabled/missing");
++    }
++    if (cparams.rs_replay || cparams.n_rs_seq != 0) {
++        return dbg("recurrent replay");
++    }
++    // below 128 tokens the plain MUL_MAT does not take the f16 hipBLASLt shadow, so the
++    // fused op would change the numerics instead of only the handoff
++    if (ubatch.n_seq_tokens <= 32 || ubatch.n_tokens < 128 ||
++            ubatch.n_tokens != ubatch.n_seq_tokens * ubatch.n_seqs) {
++        return dbg("token shape");
++    }
++    const int64_t n_z = hparams.ssm_d_state * hparams.ssm_dt_rank;
++    if (w->ne[0] != cur->ne[0] || w->ne[1] != conv_channels + n_z || w->ne[2] != 1 || w->ne[3] != 1 ||
++            (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || !ggml_is_contiguous(w) || w->view_src) {
++        return dbg("weight");
++    }
++    if (cur->type != GGML_TYPE_F32 || cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(cur)) {
++        return dbg("input");
++    }
++    if (conv_kernel->type != GGML_TYPE_F32 || conv_kernel->ne[0] != 4 || conv_kernel->ne[1] != conv_channels) {
++        return dbg("conv kernel");
++    }
++    static const bool device_ok = [dev]() {
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++        if (!reg) {
++            return false;
++        }
++        using check_fn = int (*)();
++        const auto check = reinterpret_cast<check_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_gdn_conv_device_ok"));
++        return check && check() == 1;
++    }();
++    return device_ok ? true : dbg("device");
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        cur,
+@@ -1329,9 +1398,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
+ 
+-    auto qkvz = build_qkvz(cur, il);
+-    ggml_tensor * qkv_mixed = qkvz.first;
+-    ggml_tensor * z         = qkvz.second;
++    // the qkv projection and z are built at the conv below: the fused path produces the
++    // convolved rows and z in one op instead of a [channels + n_z x T] F32 projection
++    ggml_tensor * qkv_mixed = nullptr;
++    ggml_tensor * z         = nullptr;
+ 
+     ggml_tensor * beta  = nullptr;
+     ggml_tensor * alpha = nullptr;
+@@ -1375,8 +1445,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
+     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
+ 
+-    ggml_tensor * conv_qkv_mix = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+-            conv_kernel_size - 1, conv_channels, il, conv_kernel);
++    const int64_t state_cols = conv_kernel_size - 1;
++
++    ggml_tensor * conv_qkv_mix = nullptr;
++    if (qwen4_gdn_conv_fused_enabled(hparams, cparams, ubatch, cur, model.layers[il].wqkv_z,
++            conv_kernel, model.dev_layer(il), conv_channels)) {
++        const int64_t row_total = conv_states_all->ne[0];
++        GGML_ASSERT(state_cols * conv_channels == row_total);
++
++        // the conv history is the gathered conv-state row of this layer (same tensor the
++        // unfused graph concatenates in front of the projection); the op writes the new
++        // tail back into the persistent cache cell after reading it
++        auto it = rs_rows.find(conv_states_all);
++        if (it == rs_rows.end()) {
++            it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
++        }
++        ggml_tensor * rows = it->second;
++
++        const int64_t n_z_rows = hparams.ssm_d_state * hparams.ssm_dt_rank;
++        ggml_tensor * z_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_z_rows, n_seq_tokens*n_seqs);
++        // the op writes these in place and nothing produces them, so they must not be
++        // treated as graph inputs whose storage the scheduler may reuse
++        ggml_set_output(z_out);
++
++        conv_qkv_mix = ggml_qwen4_gdn_conv(ctx0, cur, model.layers[il].wqkv_z, conv_kernel, rows,
++                conv_states_all, z_out, conv_channels, n_z_rows, n_seq_tokens, n_seqs,
++                inp->mctx->get_head());
++        ggml_build_forward_expand(gf, conv_qkv_mix);
++        cb(conv_qkv_mix, "conv_output_silu", il);
++        cb(z_out, "z", il);
++        z = z_out;
++    } else {
++        auto qkvz = build_qkvz(cur, il);
++        qkv_mixed = qkvz.first;
++        z         = qkvz.second;
++        conv_qkv_mix = build_conv_state_at(inp, conv_states_all, qkv_mixed, state_cols,
++                conv_channels, il, conv_kernel);
++    }
+ 
+     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+-- 
+2.43.0
+

@@ -1,0 +1,256 @@
+{
+  "base": "http://127.0.0.1:18090/v1",
+  "model": "qwen4-gufo",
+  "timeout": 900,
+  "max_tokens": null,
+  "needle_sizes": [
+    8192,
+    32768
+  ],
+  "cases": [
+    {
+      "section": "tools",
+      "name": "weather_city",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.0009
+    },
+    {
+      "section": "tools",
+      "name": "weather_unit",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.95827
+    },
+    {
+      "section": "tools",
+      "name": "reminder_delay",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.050984
+    },
+    {
+      "section": "tools",
+      "name": "reminder_priority",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.167117
+    },
+    {
+      "section": "tools",
+      "name": "file_extensions",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.633721
+    },
+    {
+      "section": "tools",
+      "name": "file_limit",
+      "passed": true,
+      "reason": null,
+      "seconds": 3.811169
+    },
+    {
+      "section": "tools",
+      "name": "email_nested",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.852275
+    },
+    {
+      "section": "tools",
+      "name": "email_cc",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.63052
+    },
+    {
+      "section": "tools",
+      "name": "calculate_literal",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.260149
+    },
+    {
+      "section": "tools",
+      "name": "calculate_parentheses",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.11514
+    },
+    {
+      "section": "tools",
+      "name": "translate_zh",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.307184
+    },
+    {
+      "section": "tools",
+      "name": "translate_formal",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.316696
+    },
+    {
+      "section": "json",
+      "name": "person",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.893481
+    },
+    {
+      "section": "json",
+      "name": "string_array",
+      "passed": false,
+      "reason": "JSON values differ from request",
+      "seconds": 1.045302
+    },
+    {
+      "section": "json",
+      "name": "nested",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.76449
+    },
+    {
+      "section": "json",
+      "name": "status_enum",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.706758
+    },
+    {
+      "section": "json",
+      "name": "numeric_array",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.703549
+    },
+    {
+      "section": "json",
+      "name": "object_array",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.515261
+    },
+    {
+      "section": "json",
+      "name": "boolean",
+      "passed": true,
+      "reason": null,
+      "seconds": 0.827758
+    },
+    {
+      "section": "json",
+      "name": "chinese_escape",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.450345
+    },
+    {
+      "section": "code",
+      "name": "stable_unique",
+      "passed": true,
+      "reason": null,
+      "seconds": 2.845089
+    },
+    {
+      "section": "code",
+      "name": "word_counts",
+      "passed": true,
+      "reason": null,
+      "seconds": 2.257539
+    },
+    {
+      "section": "code",
+      "name": "parse_date",
+      "passed": true,
+      "reason": null,
+      "seconds": 3.362983
+    },
+    {
+      "section": "code",
+      "name": "binary_search",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.52919
+    },
+    {
+      "section": "code",
+      "name": "running_total",
+      "passed": true,
+      "reason": null,
+      "seconds": 1.149843
+    },
+    {
+      "section": "code",
+      "name": "chunks",
+      "passed": true,
+      "reason": null,
+      "seconds": 4.420569
+    },
+    {
+      "section": "code",
+      "name": "parse_csv",
+      "passed": true,
+      "reason": null,
+      "seconds": 9.506604
+    },
+    {
+      "section": "code",
+      "name": "lru_cache",
+      "passed": true,
+      "reason": null,
+      "seconds": 3.098544
+    },
+    {
+      "section": "needle",
+      "name": "needle_8192",
+      "passed": true,
+      "reason": null,
+      "seconds": 3.103561
+    },
+    {
+      "section": "needle",
+      "name": "needle_32768",
+      "passed": true,
+      "reason": null,
+      "seconds": 9.23481
+    }
+  ],
+  "summary": {
+    "sections": {
+      "tools": {
+        "passed": 12,
+        "total": 12,
+        "pass_rate": 1.0,
+        "avg_seconds": 1.508677
+      },
+      "json": {
+        "passed": 7,
+        "total": 8,
+        "pass_rate": 0.875,
+        "avg_seconds": 0.863368
+      },
+      "code": {
+        "passed": 8,
+        "total": 8,
+        "pass_rate": 1.0,
+        "avg_seconds": 3.521295
+      },
+      "needle": {
+        "passed": 2,
+        "total": 2,
+        "pass_rate": 1.0,
+        "avg_seconds": 6.169185
+      }
+    },
+    "total": {
+      "passed": 29,
+      "total": 30,
+      "pass_rate": 0.9666666666666667,
+      "avg_seconds": 2.183993
+    }
+  }
+}

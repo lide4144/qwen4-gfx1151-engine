@@ -1,0 +1,1207 @@
+From 9511134a00ef3e68ed92538ed1d80ac36cb79959 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Mon, 7 Dec 2026 05:53:08 -0800
+Subject: [PATCH 25/42] ggml-cuda: fused Qwen4 attention projection
+ (QKV+norm+RoPE+KV store; pp8192 +1.8%, parity clean; Gufo MIT)
+
+---
+ NOTICE                                 |   7 +
+ ggml/include/ggml.h                    |  30 ++
+ ggml/src/ggml-cpu/ggml-cpu.cpp         |   3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu        | 137 +++++-
+ ggml/src/ggml-cuda/qwen4-attn-proj.cu  | 622 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qwen4-attn-proj.cuh |  30 ++
+ ggml/src/ggml.c                        |  64 ++-
+ src/models/qwen4exp.cpp                | 150 ++++--
+ 8 files changed, 1006 insertions(+), 37 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/qwen4-attn-proj.cu
+ create mode 100644 ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+
+diff --git a/NOTICE b/NOTICE
+index c7108bf..a4a25c8 100644
+--- a/NOTICE
++++ b/NOTICE
+@@ -11,6 +11,13 @@ MoeEpilogueKernel / MoeEpilogueVec4Kernel
+   - ggml/src/models/qwen4exp.cpp (build_layer_ffn)
+   - ggml/src/ggml-cuda/moe-lds.cu (RoutedPairF16Kernel / RoutedDownF16Kernel
+     schedule and the in-register Q4_K/Q6_K decode)
++  - ggml/src/ggml-cuda/qwen4-attn-proj.cu (DenseF16GEMMKernel<256,128,1,8,1,4,
++    false,false,true> with the kAttention epilogue, AttentionF16Gemm,
++    AttentionProjectionOutput, CodesToHalves and the GroupedRasterTile<128>
++    launch order, specialised to the Qwen4 text attention projection)
++  - ggml/src/ggml-cuda/ggml-cuda.cu (the Q8_0/F16 attention-projection weight
++    shadow)
++  - src/models/qwen4exp.cpp (build_layer_attn)
+ 
+ gufo is distributed under the MIT license, reproduced below:
+ 
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index d22e0e6..960c1e7 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -437,6 +437,7 @@ extern "C" {
+ 
+         GGML_OP_SIGMOID_BACK,
+         GGML_OP_MOE_FFN_QWEN4,
++        GGML_OP_QWEN4_ATTN_PROJ,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -1367,6 +1368,35 @@ extern "C" {
+     // Optional expert biases are F32 [n_out, n_expert].
+     // Optional shared_out [n_embd, n_tokens] and shared_gate [1, n_tokens] add the
+     // sigmoid-gated shared expert inside the reduction (gufo MoeEpilogue).
++    // Qwen4 fused attention projection (adapted from gufo v0.40.0, MIT): the stacked
++    // [query | gate per head, then the key heads] projection of attn_q + attn_k with the
++    // per-head RMS norm, the NEOX rope and the K cache store folded into the epilogue.
++    //   x      [n_embd, n_tokens] F32 activations
++    //   wq     [n_embd, 2*n_head*256] attn_q (query and gate interleaved per head)
++    //   wk     [n_embd, n_head_kv*256] attn_k
++    //   wv     [n_embd, n_head_kv*256] attn_v
++    //   gate   [n_head*256, n_tokens] F32, written in place
++    //   k_out  [n_head_kv*256, n_tokens] F16, written in place (the caller scatters it)
++    //   v_out  [n_head_kv*256, n_tokens] F16, written in place
++    // returns q [n_head*256, n_tokens] F32, normalized and rotated
++    GGML_API struct ggml_tensor * ggml_qwen4_attn_proj_fused(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * wq,
++            struct ggml_tensor  * wk,
++            struct ggml_tensor  * wv,
++            struct ggml_tensor  * q_gamma,
++            struct ggml_tensor  * k_gamma,
++            struct ggml_tensor  * pos,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * k_out,
++            struct ggml_tensor  * v_out,
++            int64_t               n_head,
++            int64_t               n_head_kv,
++            int64_t               n_rot,
++            float                 theta,
++            float                 eps);
++
+     GGML_API struct ggml_tensor * ggml_moe_ffn_qwen4(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * cur,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 9982f18..5f443b0 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -568,6 +568,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_GET_REL_POS:
+             // the result is F16, the values are copied without conversion
+             return src0->type == GGML_TYPE_F16;
++        case GGML_OP_QWEN4_ATTN_PROJ:
++            // fused attention projection: WMMA epilogue kernel, gfx1151 only
++            return false;
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_GATED_LINEAR_ATTN:
+         case GGML_OP_RWKV_WKV7:
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c6d4223..5cacbb9 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,6 +1,7 @@
+ #include "moe-ffn-qwen4.cuh"
+ #include "moe-i4r.cuh"
+ #include "moe-lds.cuh"
++#include "qwen4-attn-proj.cuh"
+ #include <unordered_set>
+ #include "ggml-cuda.h"
+ #include "ggml-cpp.h"
+@@ -1290,6 +1291,125 @@ static const void * ggml_backend_cuda_qwen4_dense_shadow(const ggml_tensor * w,
+     return it == ctx->qwen4_dense_shadow.end() ? nullptr : ggml_backend_buffer_get_base(it->second.get());
+ }
+ 
++static std::unordered_map<const void *, void *> & ggml_backend_cuda_qwen4_attn_proj_shadows() {
++    static std::unordered_map<const void *, void *> shadows;
++    return shadows;
++}
++
++// Qwen4 fused attention projection: the op reads attn_q and attn_k as one stacked
++// [query | gate per head, then the key heads] matrix, so the shadow is one buffer
++// holding both rows. Built on first use (gufo's AttentionF16Gemm keeps the
++// projection in Q8_0; F16 is available for an exact reference run).
++const void * ggml_backend_cuda_qwen4_attn_proj_shadow(const ggml_tensor * wq, const ggml_tensor * wk,
++        const ggml_tensor * wv, bool half_weights, int device, size_t * nbytes) {
++    if (nbytes) {
++        *nbytes = 0;
++    }
++    const auto fail = [](const char * why) {
++        static const bool dbg = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_DEBUG") != nullptr;
++        if (dbg) {
++            GGML_LOG_INFO("%s: attention projection shadow unavailable: %s\n", __func__, why);
++        }
++        return (const void *) nullptr;
++    };
++    if (!wq || !wk || !wv || !wq->buffer || !wk->buffer || !wv->buffer ||
++            !ggml_backend_buffer_is_cuda(wq->buffer) || !ggml_backend_buffer_is_cuda(wk->buffer) ||
++            !ggml_backend_buffer_is_cuda(wv->buffer)) {
++        return fail("buffers");
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(wq->buffer->context);
++    if (ctx->device != device) {
++        return fail("device");
++    }
++    const auto it = ggml_backend_cuda_qwen4_attn_proj_shadows().find(wq->data);
++    if (it != ggml_backend_cuda_qwen4_attn_proj_shadows().end()) {
++        return it->second;
++    }
++    const auto plain = [](const ggml_tensor * w) {
++        return w && w->data && !w->view_src && w->ne[2] == 1 && w->ne[3] == 1 &&
++            ggml_is_contiguous(w) && (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K);
++    };
++    if (!plain(wq) || !plain(wk) || !plain(wv) ||
++            wq->ne[0] != wk->ne[0] || wq->ne[0] != wv->ne[0]) {
++        return fail("shape");
++    }
++    const size_t nq = ggml_nelements(wq);
++    const size_t nk = ggml_nelements(wk);
++    const size_t nv = ggml_nelements(wv);
++    if ((nq % 32) != 0 || (nk % 32) != 0 || (nv % 32) != 0) {
++        return fail("blocks");
++    }
++    const size_t bytes = half_weights ? (nq + nk + nv) * sizeof(half) : (nq + nk + nv) / 32 * 34;
++    // standalone device memory: going through the weight buffer type made the backend
++    // allocator hand out overlapping ranges (a later GEMM then read unmapped memory)
++    ggml_cuda_set_device(ctx->device);
++    void * shadow_data = nullptr;
++    if (cudaMalloc(&shadow_data, bytes) != cudaSuccess) {
++        GGML_LOG_WARN("%s: %s: attention projection shadow allocation failed\n", __func__, wq->name);
++        return fail("alloc");
++    }
++    auto & ap_shadows = ggml_backend_cuda_qwen4_attn_proj_shadows();
++    const auto stream = cudaStreamPerThread;
++    to_fp16_cuda_t to_f16[3] = {
++        ggml_get_to_fp16_cuda(wq->type), ggml_get_to_fp16_cuda(wk->type), ggml_get_to_fp16_cuda(wv->type),
++    };
++    if (!to_f16[0] || !to_f16[1] || !to_f16[2]) {
++        return fail("to_f16");
++    }
++    auto * base = static_cast<std::uint8_t *>(shadow_data);
++    if (!half_weights) {
++        // dequantize to a scratch f16 copy, then re-encode it as Q8_0 in place of the
++        // shadow (the packed form is 34 bytes per 32 values, so it cannot be done in place)
++        void * tmp_raw = nullptr;
++        if (cudaMalloc(&tmp_raw, nq * sizeof(half)) != cudaSuccess) {
++            return fail("tmp alloc");
++        }
++        struct tmp_guard {
++            void * p;
++            ~tmp_guard() { cudaFree(p); }
++        } tmp_guard_{tmp_raw};
++        const ggml_tensor * ws[3] = { wq, wk, wv };
++        const size_t ns[3] = { nq, nk, nv };
++        size_t dst_off = 0;
++        for (int t = 0; t < 3; ++t) {
++            to_f16[t](ws[t]->data, static_cast<half *>(tmp_raw), ns[t], stream);
++            CUDA_CHECK(cudaGetLastError());
++            ggml_cuda_qwen4_attn_proj_pack_q8_0(tmp_raw, base + dst_off,
++                    (int64_t) ns[t], stream);
++            CUDA_CHECK(cudaGetLastError());
++            dst_off += ns[t] / 32 * 34;
++        }
++    } else {
++        auto * half_base = reinterpret_cast<half *>(base);
++        to_f16[0](wq->data, half_base, nq, stream);
++        to_f16[1](wk->data, half_base + nq, nk, stream);
++        to_f16[2](wv->data, half_base + nq + nk, nv, stream);
++    }
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    ap_shadows.emplace(wq->data, shadow_data);
++    if (nbytes) {
++        *nbytes = bytes;
++    }
++    return base;
++}
++
++// create the fused attention-projection shadow before the graph runs: allocating a
++// 191 MiB buffer while the graph is executing unsettled the backend allocator and
++// made a later GEMM read unmapped memory.
++static size_t ggml_backend_cuda_qwen4_attn_proj_shadow_prepare(const ggml_tensor * wq, const ggml_tensor * wk,
++        const ggml_tensor * wv) {
++    if (!wq || !wk || !wv) {
++        return 0;
++    }
++    const char * env = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_Q8");
++    const bool half = env && env[0] == '0';
++    size_t bytes = 0;
++    const int device = ggml_cuda_get_device();
++    ggml_cuda_set_device(device);
++    ggml_backend_cuda_qwen4_attn_proj_shadow(wq, wk, wv, half, device, &bytes);
++    return bytes;
++}
++
+ // P1a: run the dense prefill GEMM in f16 through hipBLASLt. The GEMM writes f16 and a
+ // separate convert produces the f32 output: hipBLASLt's f32-output kernels are 1.1-1.7x
+ // slower than the 16-bit-output ones on gfx1151, which eats the entire gain at these shapes
+@@ -3251,7 +3371,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                     ggml_cuda_op_mul_mat_scale(ctx, dst);
+                 }
+             } break;
+-#ifdef GGML_USE_HIP
++#if defined(GGML_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
++        case GGML_OP_QWEN4_ATTN_PROJ:
++            if (!ggml_cuda_qwen4_attn_proj(ctx, dst)) {
++                GGML_ABORT("Qwen4 fused attention projection is unavailable on this device");
++            }
++            break;
+         case GGML_OP_MOE_FFN_QWEN4: {
+             void * i4r = nullptr;
+             bool i4r_down = false;
+@@ -4722,6 +4847,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             }
+         case GGML_OP_MOE_FFN_QWEN4:
+             return ggml_cuda_moe_ffn_qwen4_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
++#ifdef GGML_USE_HIP
++        case GGML_OP_QWEN4_ATTN_PROJ:
++            return ggml_cuda_qwen4_attn_proj_supported(ggml_cuda_info().devices[dev_ctx->device].cc, op);
++#endif
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+@@ -5391,6 +5520,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_qwen4_dense_shadow_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_dense_shadow_prepare;
+     }
++    if (strcmp(name, "ggml_backend_qwen4_attn_proj_device_ok") == 0) {
++        return (void *)ggml_cuda_qwen4_attn_proj_device_ok;
++    }
++    if (strcmp(name, "ggml_backend_qwen4_attn_proj_shadow_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_attn_proj_shadow_prepare;
++    }
+ #endif
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cu b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+new file mode 100644
+index 0000000..f9f5b4e
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+@@ -0,0 +1,622 @@
++// Fused QKV(+gate) projection with head-norm / RoPE / K-cache-store epilogue
++// for Qwen4-35B-A3B on gfx1151.
++//
++// Adapted from gufo v0.40.0 (MIT), src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp:
++//   DenseF16GEMMKernel<256, 128, BK, 8, 1, 4, false, false, true> (the
++//   kAttention epilogue, one 256-row tile per query/gate/key/value head),
++//   AttentionF16Gemm, AttentionProjectionOutput, CodesToHalves and the
++//   GroupedRasterTile<128> launch order.
++// Copyright (c) 2026 gufo contributors. See NOTICE at the repository root.
++//
++// Differences from the reference:
++//   * one object instead of a GEMM template: the Qwen4 text attention
++//     projection with F32 activations, no YaRN, no vision rope;
++//   * weights are a load-time Q8_0 (default) or F16 shadow of attn_q + attn_k +
++//     attn_v, laid out as gufo's stacked [query | gate] per head, then the two
++//     key heads and the two value heads, so one 256-row tile is one head.
++//     F16 keeps the projection exact but spills gufo's dual accumulator, see
++//     the report;
++//   * the projected keys and values go to F16 row tensors (the caller's cpy_k /
++//     cpy_v scatter them into the cache) instead of writing the cache from the
++//     epilogue, and the rope angle comes from pos[t] rather than position + token;
++//   * QAP_BK = 2: one 64-element K block per LDS stage (48 KB), half the
++//     barriers per K pass, measured +1.0 % over gufo's BK = 1.
++//
++// Geometry: hidden 2048, 16 query heads, 2 KV heads, head dim 256, 64 rotary
++// dimensions, NEOX pairing (rotated with its n_rot/2 partner).
++
++#include "qwen4-attn-proj.cuh"
++
++#include "ggml-backend.h"
++#include "ggml-cuda.h"
++
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <string>
++
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++using v16h = _Float16 __attribute__((ext_vector_type(16)));
++using v8f  = float    __attribute__((ext_vector_type(8)));
++
++// Byte permute of two Q8_0 codes into the mantissas of 1024.0 (exact for
++// q < 128), then (x + magic) * scale + bias. From gufo CodesToHalves.
++static constexpr std::uint32_t kHalfMagic = 0x64646464U;
++
++// 32-element K blocks per LDS stage: 1 is gufo's, 2 halves the barriers per K
++// pass (48 KB of LDS instead of 24 KB) and measured +1.0 % at pp8192.
++static constexpr int QAP_BK = 2;
++
++static __device__ __forceinline__ void codes_to_halves(
++        std::uint32_t codes, __half2 magic, __half2 scale2, __half2 bias2, __half2 & lo, __half2 & hi) {
++    const std::uint32_t p0 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x01050004U);
++    const std::uint32_t p1 = __builtin_amdgcn_perm(codes, kHalfMagic, 0x03070206U);
++    lo = __hfma2(__hadd2(__builtin_bit_cast(__half2, p0), magic), scale2, bias2);
++    hi = __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale2, bias2);
++}
++
++static __device__ __forceinline__ v8f qap_wmma(v16h a, v16h b, v8f c) {
++    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
++}
++
++// Block-wide sum over one wave; every lane receives the total.
++static __device__ __forceinline__ float qap_wave_sum(float v) {
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++        v += __shfl_xor(v, offset);
++    }
++    return v;
++}
++
++struct qap_params {
++    const float *   q_gamma;
++    const float *   k_gamma;
++    const int32_t * pos;        // rope position per token
++    float *         gate;       // [heads*dim, batch]
++    __half *        k_out;      // [kv_heads*dim, batch]
++    __half *        v_out;      // [kv_heads*dim, batch]
++    int       k;                // hidden
++    int       batch;            // tokens
++    int       rows;             // rows of the fused weight
++    int       heads;            // query heads
++    int       kv_heads;
++    float     theta;
++    float     eps;
++};
++
++// token tiles are grouped in bands of 4096 tokens so that all row tiles of a
++// band run back to back and share the activation tile in L2 (gufo
++// GroupedRasterTile<BN>).
++struct qap_raster {
++    unsigned token_tile;
++    unsigned row_tile;
++    unsigned group_tile;
++    unsigned group_width;
++};
++
++static __device__ __forceinline__ qap_raster qap_grouped_raster() {
++    constexpr unsigned kGroupTiles = 4096 / 128;
++    const unsigned per_group = kGroupTiles * gridDim.y;
++    const unsigned linear    = blockIdx.y * gridDim.x + blockIdx.x;
++    const unsigned group     = linear / per_group;
++    const unsigned first     = group * kGroupTiles;
++    qap_raster r;
++    r.group_width = min(kGroupTiles, gridDim.x - first);
++    const unsigned rem = linear - group * per_group;
++    r.group_tile = rem % r.group_width;
++    r.token_tile = first + r.group_tile;
++    r.row_tile   = rem / r.group_width;
++    return r;
++}
++
++template <bool kHalfWeights>
++__launch_bounds__(256) __global__ void qwen4_attn_proj_kernel(
++        const void * __restrict__ w, const float * __restrict__ x,
++        float * __restrict__ q_out, const qap_params p) {
++    constexpr int BM = 256;
++    constexpr int BN = 128;
++    constexpr int BK = QAP_BK;
++    constexpr int WM = 8;
++    constexpr int WN = 1;
++    constexpr int kRowTiles = BM / 16;
++    constexpr int kTokTiles = BN / 16;
++    constexpr int kWaveRowTiles = kRowTiles / WM;   // 2
++    constexpr int kWaveTokTiles = kTokTiles / WN;   // 8
++    constexpr int kAUnits = BM * BK;
++    constexpr int kBUnits = BN * BK;
++    constexpr int kAPer   = (kAUnits + 255) / 256;  // 1
++    constexpr int kBPer   = (kBUnits + 255) / 256;  // 1
++    constexpr int kLdsChunks = BK * (BM + BN) * 4;
++
++    __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsChunks];
++    auto * s_a = reinterpret_cast<uint4 (*)[BM][4]>(s_lds);
++    auto * s_b = reinterpret_cast<uint4 (*)[BN][4]>(s_lds + BK * BM * 4);
++    const auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
++
++    const int num_kb = p.k / 32;
++    const int m_i    = p.rows;
++    const auto * w_bytes = static_cast<const std::uint8_t *>(w);
++
++    const int tid      = static_cast<int>(threadIdx.x);
++    const int wave_id  = tid >> 5;
++    const int lane_id  = tid & 31;
++    const int sub_lane = lane_id & 15;
++    const int half_id  = lane_id >> 4;
++    const int wave_row = wave_id / WN;
++
++    const qap_raster tile = qap_grouped_raster();
++    // four row tiles per token tile in launch order (gufo kRowGroup = 4)
++    const unsigned row_group = tile.row_tile / 4;
++    const unsigned within    = (tile.row_tile % 4) * tile.group_width + tile.group_tile;
++    const int r_block = (int) (row_group * 4 + within % 4) * BM;
++    const int t_block = (int) (tile.token_tile - tile.group_tile + within / 4) * BN;
++    const auto token_of = [&](int local) { return t_block + local; };
++
++    const std::uint8_t * a_ptr[kAPer];
++    bool a_live[kAPer];
++#pragma unroll
++    for (int q = 0; q < kAPer; ++q) {
++        const int idx = q * 256 + tid;
++        const int r   = r_block + idx / BK;
++        a_live[q] = idx < kAUnits && r < m_i;
++        a_ptr[q]  = w_bytes + static_cast<std::size_t>(a_live[q] ? r : (m_i - 1)) *
++                                  static_cast<std::size_t>(num_kb) * (kHalfWeights ? 64 : 34);
++    }
++    const float * b_ptr[kBPer];
++#pragma unroll
++    for (int q = 0; q < kBPer; ++q) {
++        const int idx = q * 256 + tid;
++        const int t   = token_of(idx / BK);
++        b_ptr[q] = (idx < kBUnits && t < p.batch) ? x + static_cast<std::size_t>(t) * p.k : nullptr;
++    }
++
++    uint4 a_codes[kAPer][2];
++    uint4 a_half[kHalfWeights ? kAPer : 1][4];
++    std::uint32_t a_d[kAPer];
++    uint4 b_data[kBPer][4];
++
++    const auto fetch_stage = [&](int kb0) {
++#pragma unroll
++        for (int q = 0; q < kAPer; ++q) {
++            const int kb    = kb0 + (((q * 256) + tid) % BK);
++            const bool live = a_live[q] && kb < num_kb;
++            if constexpr (kHalfWeights) {
++                const auto * src = reinterpret_cast<const uint4 *>(a_ptr[q] + (std::size_t) kb * 64);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    a_half[q][c] = live ? src[c] : make_uint4(0u, 0u, 0u, 0u);
++                }
++            } else {
++                const std::uint8_t * blk = a_ptr[q] + (std::size_t) (live ? kb : (num_kb - 1)) * 34;
++                a_d[q] = live ? *reinterpret_cast<const std::uint16_t *>(blk) : 0U;
++                __builtin_memcpy(&a_codes[q][0], blk + 2,  16);
++                __builtin_memcpy(&a_codes[q][1], blk + 18, 16);
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < kBPer; ++q) {
++            const int kb = kb0 + (((q * 256) + tid) % BK);
++            // F32 activations: 32 elements are eight float4, packed to halves
++            if (b_ptr[q] != nullptr && kb < num_kb) {
++                const auto * src = reinterpret_cast<const float4 *>(b_ptr[q] + (std::size_t) kb * 32);
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    const float4 lo = src[2 * c + 0];
++                    const float4 hi = src[2 * c + 1];
++                    uint4 v;
++                    __half * h = reinterpret_cast<__half *>(&v);
++                    h[0] = __float2half_rn(lo.x);
++                    h[1] = __float2half_rn(lo.y);
++                    h[2] = __float2half_rn(lo.z);
++                    h[3] = __float2half_rn(lo.w);
++                    h[4] = __float2half_rn(hi.x);
++                    h[5] = __float2half_rn(hi.y);
++                    h[6] = __float2half_rn(hi.z);
++                    h[7] = __float2half_rn(hi.w);
++                    b_data[q][c] = v;
++                }
++            } else {
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    b_data[q][c] = make_uint4(0u, 0u, 0u, 0u);
++                }
++            }
++        }
++    };
++
++    const __half2 magic = __floats2half2_rn(-1152.0F, -1152.0F);
++    const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
++
++    const auto commit_stage = [&]() {
++#pragma unroll
++        for (int q = 0; q < kAPer; ++q) {
++            const int idx = (q * 256) + tid;
++            if (idx >= kAUnits) {
++                break;
++            }
++            const int row = idx / BK;
++            const int kk  = idx % BK;
++            if constexpr (kHalfWeights) {
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    s_a[kk][row][swizzle(row, c)] = a_half[q][c];
++                }
++            } else {
++                // Q8_0 codes are signed; flipping the sign bit carries q + 128, which
++                // the 1152 magic takes back out.
++                const std::uint32_t words[8] = {
++                    a_codes[q][0].x, a_codes[q][0].y, a_codes[q][0].z, a_codes[q][0].w,
++                    a_codes[q][1].x, a_codes[q][1].y, a_codes[q][1].z, a_codes[q][1].w};
++                const __half2 scale2 = __half2half2(
++                        __builtin_bit_cast(__half, static_cast<std::uint16_t>(a_d[q])));
++                __half2 h[16];
++#pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    codes_to_halves(words[i] ^ 0x80808080U, magic, scale2, zero2, h[2 * i], h[2 * i + 1]);
++                }
++#pragma unroll
++                for (int c = 0; c < 4; ++c) {
++                    uint4 v;
++                    __builtin_memcpy(&v, &h[4 * c], 16);
++                    s_a[kk][row][swizzle(row, c)] = v;
++                }
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < kBPer; ++q) {
++            const int idx = (q * 256) + tid;
++            if (idx >= kBUnits) {
++                break;
++            }
++            const int t  = idx / BK;
++            const int kk = idx % BK;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                s_b[kk][t][swizzle(t, c)] = b_data[q][c];
++            }
++        }
++    };
++
++    v8f acc[kWaveRowTiles][kWaveTokTiles];
++    v8f acc_high[kHalfWeights ? kWaveRowTiles : 1][kHalfWeights ? kWaveTokTiles : 1]{};
++#pragma unroll
++    for (int i = 0; i < kWaveRowTiles; ++i) {
++#pragma unroll
++        for (int j = 0; j < kWaveTokTiles; ++j) {
++            acc[i][j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
++        }
++    }
++
++    fetch_stage(0);
++    for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
++        commit_stage();
++        __syncthreads();
++        if (kb0 + BK < num_kb) {
++            fetch_stage(kb0 + BK);
++        }
++        // keeps the next stage's loads ahead of the matrix work
++        __builtin_amdgcn_sched_barrier(0);
++#pragma unroll
++        for (int kb = 0; kb < BK; ++kb) {
++            v16h a_lo[kWaveRowTiles];
++            v16h a_hi[kWaveRowTiles];
++#pragma unroll
++            for (int i = 0; i < kWaveRowTiles; ++i) {
++                const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
++                uint4 c[4];
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    c[q] = s_a[kb][row][swizzle(row, q)];
++                }
++                __builtin_memcpy(&a_lo[i], &c[0], 32);
++                __builtin_memcpy(&a_hi[i], &c[2], 32);
++            }
++#pragma unroll
++            for (int j = 0; j < kWaveTokTiles; ++j) {
++                const int t = j * 16 + sub_lane;
++                uint4 c[4];
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    c[q] = s_b[kb][t][swizzle(t, q)];
++                }
++                v16h b_lo;
++                v16h b_hi;
++                __builtin_memcpy(&b_lo, &c[0], 32);
++                __builtin_memcpy(&b_hi, &c[2], 32);
++#pragma unroll
++                for (int i = 0; i < kWaveRowTiles; ++i) {
++                    if constexpr (kHalfWeights) {
++                        acc[i][j]      = qap_wmma(a_lo[i], b_lo, acc[i][j]);
++                        acc_high[i][j] = qap_wmma(a_hi[i], b_hi, acc_high[i][j]);
++                    } else {
++                        acc[i][j] = qap_wmma(a_lo[i], b_lo, acc[i][j]);
++                        acc[i][j] = qap_wmma(a_hi[i], b_hi, acc[i][j]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if constexpr (kHalfWeights) {
++#pragma unroll
++        for (int i = 0; i < kWaveRowTiles; ++i) {
++#pragma unroll
++            for (int j = 0; j < kWaveTokTiles; ++j) {
++                acc[i][j] += acc_high[i][j];
++            }
++        }
++    }
++
++    // ---- attention epilogue (gufo kAttention) --------------------------------
++    // Rows: [query | gate] per query head, then one row tile per key head.
++    constexpr unsigned stride = 36;
++    const unsigned dim        = 256;
++    const unsigned kvwidth    = dim * (unsigned) p.kv_heads;
++    // two heads per query head (query and gate), then one row tile per key head and
++    // one per value head (gufo: m / dim - 4)
++    const unsigned gated_rows = (unsigned) (m_i / (int) dim) - 2u * (unsigned) p.kv_heads;
++    const unsigned width      = gated_rows / 2 * dim;
++
++    float * scratch = reinterpret_cast<float *>(s_lds);
++    float * s_tile  = scratch + wave_id * 16 * stride;
++
++    const unsigned projection_head = (unsigned) r_block / dim;
++    const bool is_query = projection_head <  gated_rows && (projection_head % 2) == 0;
++    const unsigned kv_first = gated_rows;
++    const unsigned v_first  = gated_rows + (unsigned) p.kv_heads;
++    const bool is_key   = projection_head >= kv_first && projection_head < v_first;
++    const bool is_value = projection_head >= v_first && projection_head < v_first + (unsigned) p.kv_heads;
++    const bool is_gate  = projection_head < gated_rows && (projection_head % 2) == 1;
++    const unsigned head = projection_head < gated_rows ? projection_head / 2
++                         : projection_head < v_first  ? projection_head - kv_first
++                                                      : projection_head - v_first;
++#pragma unroll
++    for (int j = 0; j < kWaveTokTiles; ++j) {
++#pragma unroll
++        for (int l = 0; l < 8; ++l) {
++            s_tile[sub_lane * stride + 2 * l + half_id]      = acc[0][j][l];
++            s_tile[sub_lane * stride + 16 + 2 * l + half_id] = acc[1][j][l];
++        }
++        __syncthreads();
++#pragma unroll
++        for (unsigned phase = 0; phase < 2; ++phase) {
++            // one wave handles a token, emulating its original eight-wave norm
++            const unsigned tok_local = wave_id * 2 + phase;
++            const std::size_t tok = (std::size_t) t_block + j * 16 + tok_local;
++            if (tok < (std::size_t) p.batch) {
++                float v[8];
++#pragma unroll
++                for (unsigned c = 0; c < 8; ++c) {
++                    v[c] = scratch[(c * 16 + tok_local) * stride + lane_id];
++                }
++                if (is_query || is_key) {
++                    float total = 0.0F;
++#pragma unroll
++                    for (unsigned c = 0; c < 8; ++c) {
++                        // match the separate norm: round each square and each wave
++                        // sum before accumulating the eight partials
++                        float sq = v[c] * v[c];
++                        asm volatile("" : "+v"(sq));
++                        float ss = qap_wave_sum(sq);
++                        asm volatile("" : "+v"(ss));
++                        total += ss;
++                        asm volatile("" : "+v"(total));
++                    }
++                    const float scale = rsqrtf(total / 256.0F + p.eps);
++                    const float * gamma = is_query ? p.q_gamma : p.k_gamma;
++#pragma unroll
++                    for (unsigned c = 0; c < 8; ++c) {
++                        v[c] = v[c] * scale;
++                        asm volatile("" : "+v"(v[c]));
++                        v[c] = v[c] * gamma[c * 32 + lane_id];
++                        asm volatile("" : "+v"(v[c]));
++                    }
++                    const float freq = powf(p.theta, -2.0F * static_cast<float>(lane_id) / 64.0F);
++                    float sn = 0.0F, cs = 0.0F;
++                    sincosf((float) p.pos[tok] * freq, &sn, &cs);
++                    const float lo = __fmaf_rn(v[0], cs, -__fmul_rn(v[1], sn));
++                    const float hi = __fmaf_rn(v[0], sn,  __fmul_rn(v[1], cs));
++                    v[0] = lo;
++                    v[1] = hi;
++                }
++#pragma unroll
++                for (unsigned c = 0; c < 8; ++c) {
++                    const unsigned col = c * 32 + lane_id;
++                    if (is_query) {
++                        q_out[tok * width + head * dim + col] = v[c];
++                    } else if (is_gate) {
++                        p.gate[tok * width + head * dim + col] = v[c];
++                    } else if (is_key) {
++                        p.k_out[tok * (std::size_t) kvwidth + head * dim + col] = __float2half_rn(v[c]);
++                    } else if (is_value) {
++                        p.v_out[tok * (std::size_t) kvwidth + head * dim + col] = __float2half_rn(v[c]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++}
++
++// F16 -> one block_q8_0 per 32 elements ({half d; int8 qs[32]}), the same
++// rounding as ggml's quantize_row_q8_0_ref.
++__global__ void qwen4_attn_proj_pack_q8_0_kernel(const __half * __restrict__ src,
++                                                 std::uint8_t * __restrict__ dst, long long nblocks) {
++    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    const __half * x = src + b * 32;
++    float amax = 0.0F;
++    for (int i = 0; i < 32; ++i) {
++        amax = fmaxf(amax, fabsf(__half2float(x[i])));
++    }
++    const float d  = amax / 127.0F;
++    const float id = d != 0.0F ? 1.0F / d : 0.0F;
++    std::uint8_t * out = dst + b * 34;
++    const std::uint16_t dh = __half_as_ushort(__float2half_rn(d));
++    __builtin_memcpy(out, &dh, 2);
++    for (int i = 0; i < 32; ++i) {
++        out[2 + i] = (std::uint8_t) (std::int8_t) roundf(__half2float(x[i]) * id);
++    }
++}
++
++void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream) {
++    const long long nblocks = nelem / 32;
++    const int threads = 256;
++    const long long blocks = (nblocks + threads - 1) / threads;
++    qwen4_attn_proj_pack_q8_0_kernel<<<(unsigned) blocks, threads, 0, stream>>>(
++            static_cast<const __half *>(src), static_cast<std::uint8_t *>(dst), nblocks);
++}
++
++// op params layout, see ggml_qwen4_attn_proj_fused()
++static constexpr int QAP_P_HEADS   = 0;
++static constexpr int QAP_P_KV      = 1;
++static constexpr int QAP_P_NROT    = 2;
++static constexpr int QAP_P_THETA   = 3;  // float at word 3
++static constexpr int QAP_P_EPS     = 4;  // float at word 4
++
++// graph-side capability query: the fork builds for one gfx1151 APU, and the
++// device is not part of the public dev-props, so this answers for device 0.
++int ggml_cuda_qwen4_attn_proj_device_ok() {
++    return ggml_cuda_info().devices[0].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 ? 1 : 0;
++}
++
++// why the fused projection declines an op (only shown with LLAMA_HIP_QWEN4_ATTN_PROJ_DEBUG=1)
++static bool qap_supported_fail(const ggml_tensor * op, const char * why) {
++    static const bool dbg = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_DEBUG") != nullptr;
++    if (dbg) {
++        static std::string last;
++        if (last != why) {
++            GGML_LOG_WARN("%s: fused attention projection declined: %s (dst ne=[%lld,%lld])\n", __func__, why,
++                    (long long) op->ne[0], (long long) op->ne[1]);
++            last = why;
++        }
++    }
++    return false;
++}
++
++bool ggml_cuda_qwen4_attn_proj_supported(int cc, const ggml_tensor * op) {
++    if (cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
++        return qap_supported_fail(op, "cc");
++    }
++    const ggml_tensor * x   = op->src[0];
++    const ggml_tensor * wq  = op->src[1];
++    const ggml_tensor * wk  = op->src[2];
++    const ggml_tensor * wv  = op->src[3];
++    const ggml_tensor * qg  = op->src[4];
++    const ggml_tensor * kg  = op->src[5];
++    const ggml_tensor * pos = op->src[6];
++    const ggml_tensor * gat = op->src[7];
++    const ggml_tensor * ko  = op->src[8];
++    const ggml_tensor * vo  = op->src[9];
++    if (!x || !wq || !wk || !wv || !qg || !kg || !pos || !gat || !ko || !vo) {
++        return qap_supported_fail(op, "null src");
++    }
++    if (x->type != GGML_TYPE_F32 || qg->type != GGML_TYPE_F32 || kg->type != GGML_TYPE_F32 ||
++            pos->type != GGML_TYPE_I32 || gat->type != GGML_TYPE_F32 ||
++            ko->type != GGML_TYPE_F16 || vo->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F32) {
++        return qap_supported_fail(op, "types");
++    }
++    // attn_v is Q6_K in some layers of the Q4_K_M file, so the three weights are
++    // converted to the shadow independently
++    const auto quant = [](const ggml_tensor * w) {
++        return w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K;
++    };
++    if (!quant(wq) || !quant(wk) || !quant(wv)) {
++        return qap_supported_fail(op, "w types");
++    }
++    const int64_t heads   = ((const int32_t *) op->op_params)[QAP_P_HEADS];
++    const int64_t kv      = ((const int32_t *) op->op_params)[QAP_P_KV];
++    const int64_t n_rot   = ((const int32_t *) op->op_params)[QAP_P_NROT];
++    if (heads != 16 || kv != 2 || n_rot != 64) {
++        return qap_supported_fail(op, "hidden");
++    }
++    const int64_t k = wq->ne[0];
++    if (k != 2048 || wk->ne[0] != k || wv->ne[0] != k || x->ne[0] != k) {
++        return qap_supported_fail(op, "rows");
++    }
++    if (wq->ne[1] != heads * 512 || wk->ne[1] != kv * 256 || wv->ne[1] != kv * 256) {
++        return qap_supported_fail(op, "batch/stride");
++    }
++    const int64_t batch = x->ne[1];
++    // gufo's grouped raster needs whole 4-row-tile bands: 512 tokens = 4 tiles
++    if (batch < 512 || batch % 512 != 0 || batch != op->ne[1] || batch != gat->ne[1] ||
++            batch != pos->ne[0] || batch != ko->ne[1] || batch != vo->ne[1]) {
++        return qap_supported_fail(op, "dst width");
++    }
++    if (op->ne[0] != heads * 256 || gat->ne[0] != heads * 256) {
++        return qap_supported_fail(op, "gamma");
++    }
++    if (qg->ne[0] != 256 || kg->ne[0] != 256) {
++        return qap_supported_fail(op, "k_out");
++    }
++    if (ko->ne[0] != kv * 256 || ko->ne[2] != 1 || ko->ne[3] != 1 || !ggml_is_contiguous(ko)) {
++        return qap_supported_fail(op, "v_out");
++    }
++    if (vo->ne[0] != kv * 256 || vo->ne[2] != 1 || vo->ne[3] != 1 || !ggml_is_contiguous(vo)) {
++        return qap_supported_fail(op, "w dims");
++    }
++    return wq->ne[2] == 1 && wq->ne[3] == 1 && wk->ne[2] == 1 && wk->ne[3] == 1 &&
++           wv->ne[2] == 1 && wv->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1;
++}
++
++bool ggml_cuda_qwen4_attn_proj(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * wq  = dst->src[1];
++    const ggml_tensor * wk  = dst->src[2];
++    const ggml_tensor * wv  = dst->src[3];
++    const ggml_tensor * qg  = dst->src[4];
++    const ggml_tensor * kg  = dst->src[5];
++    const ggml_tensor * pos = dst->src[6];
++    const ggml_tensor * gat = dst->src[7];
++    const ggml_tensor * ko  = dst->src[8];
++    const ggml_tensor * vo  = dst->src[9];
++
++    const int32_t * op = (const int32_t *) dst->op_params;
++    qap_params p = {};
++    p.q_gamma = (const float *) qg->data;
++    p.k_gamma = (const float *) kg->data;
++    p.pos     = (const int32_t *) pos->data;
++    p.gate    = (float *) gat->data;
++    p.k_out   = (__half *) ko->data;
++    p.v_out   = (__half *) vo->data;
++    p.k       = (int) x->ne[0];
++    p.batch   = (int) x->ne[1];
++    p.rows    = (int) (wq->ne[1] + wk->ne[1] + wv->ne[1]);
++    p.heads   = op[QAP_P_HEADS];
++    p.kv_heads = op[QAP_P_KV];
++    memcpy(&p.theta, op + QAP_P_THETA, sizeof(float));
++    memcpy(&p.eps,   op + QAP_P_EPS,   sizeof(float));
++
++    // f16 weights keep the projection exact; Q8_0 is what gufo's fused
++    // attention projection uses (194 MiB instead of 360 MiB for 10 layers)
++    static const bool q8_weights = []() {
++        const char * v = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_Q8");
++        return !(v && v[0] == '0');
++    }();
++
++    size_t shadow_bytes = 0;
++    const void * w = ggml_backend_cuda_qwen4_attn_proj_shadow(wq, wk, wv, !q8_weights, ctx.device, &shadow_bytes);
++    if (!w) {
++        return false;
++    }
++    static const bool logged = (GGML_LOG_INFO("%s: Qwen4 fused attention projection active "
++            "(f16 WMMA, %s weights, %.1f MiB shadow)\n", __func__,
++            q8_weights ? "Q8_0" : "F16", (double) shadow_bytes / (1024.0 * 1024.0)), true);
++    GGML_UNUSED(logged);
++
++    const dim3 grid((p.batch + 127) / 128, (p.rows + 255) / 256);
++    if (q8_weights) {
++        qwen4_attn_proj_kernel<false><<<grid, 256, 0, ctx.stream()>>>(
++                w, (const float *) x->data, (float *) dst->data, p);
++    } else {
++        qwen4_attn_proj_kernel<true><<<grid, 256, 0, ctx.stream()>>>(
++                w, (const float *) x->data, (float *) dst->data, p);
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cuh b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+new file mode 100644
+index 0000000..1d3b7ca
+--- /dev/null
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+@@ -0,0 +1,30 @@
++// Fused QKV(+gate) projection with head-norm / RoPE / K-cache epilogue for
++// Qwen4-35B-A3B on gfx1151.
++//
++// Adapted from gufo v0.40.0 (MIT), src/models/qwen4_35b_a3b/kernels/rocm/:
++//   DenseF16GEMMKernel<256,128,1,8,1,4,false,false,true,...,kHalfWeights>
++//   AttentionF16Gemm / AttentionProjectionOutput
++// Copyright (c) 2026 gufo contributors. See NOTICE at the repository root.
++#pragma once
++
++#include "common.cuh"
++
++struct ggml_backend_cuda_context;
++struct ggml_tensor;
++
++// true when the fused projection can run on this device for this op
++bool ggml_cuda_qwen4_attn_proj_supported(int cc, const ggml_tensor * op);
++
++// graph-side capability query (1 when the backend device is gfx1151)
++extern "C" int ggml_cuda_qwen4_attn_proj_device_ok();
++
++// run GGML_OP_QWEN4_ATTN_PROJ
++bool ggml_cuda_qwen4_attn_proj(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// the [k, rows] Q8_0 / F16 shadow of attn_q + attn_k for one layer, built on
++// first use and cached on the weight buffer; nullptr when it cannot be built
++const void * ggml_backend_cuda_qwen4_attn_proj_shadow(const ggml_tensor * wq, const ggml_tensor * wk,
++        const ggml_tensor * wv, bool half_weights, int device, size_t * nbytes);
++
++// F16 -> block_q8_0, defined next to the fused kernel
++void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 4c268fc..942b503 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1121,9 +1121,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+ 
+     "SIGMOID_BACK",
+     "MOE_FFN_QWEN4",
++    "QWEN4_ATTN_PROJ",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
++static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1242,9 +1243,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+ 
+     "sigmoid_back(x)",
+     "moe_ffn_qwen4(x, router, up, gate, down, up_b, gate_b, down_b)",
++    "qwen4_attn_proj_fused(x, wq, wk, q_norm, k_norm, pos, gate, k)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
++static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -3495,6 +3497,64 @@ struct ggml_tensor * ggml_mul_mat_id(
+     return ggml_mul_mat_id_ext(ctx, as, b, ids, NULL, NULL);
+ }
+ 
++struct ggml_tensor * ggml_qwen4_attn_proj_fused(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * wq,
++        struct ggml_tensor  * wk,
++        struct ggml_tensor  * wv,
++        struct ggml_tensor  * q_gamma,
++        struct ggml_tensor  * k_gamma,
++        struct ggml_tensor  * pos,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * k_out,
++        struct ggml_tensor  * v_out,
++        int64_t               n_head,
++        int64_t               n_head_kv,
++        int64_t               n_rot,
++        float                 theta,
++        float                 eps) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_matrix(x));
++    GGML_ASSERT(q_gamma->type == GGML_TYPE_F32 && q_gamma->ne[0] == 256);
++    GGML_ASSERT(k_gamma->type == GGML_TYPE_F32 && k_gamma->ne[0] == 256);
++    GGML_ASSERT(pos->type == GGML_TYPE_I32 && pos->ne[0] == x->ne[1] && pos->ne[1] == 1);
++    GGML_ASSERT(k_out->type == GGML_TYPE_F16 && k_out->ne[0] == n_head_kv * 256);
++    GGML_ASSERT(k_out->ne[1] == x->ne[1] && k_out->ne[2] == 1 && k_out->ne[3] == 1);
++    GGML_ASSERT(v_out->type == GGML_TYPE_F16 && ggml_are_same_shape(k_out, v_out));
++
++    const int64_t n_embd   = x->ne[0];
++    const int64_t n_tokens = x->ne[1];
++    const int64_t n_embd_q = n_head * 256;
++
++    GGML_ASSERT(wq->ne[0] == n_embd && wq->ne[1] == 2 * n_embd_q && wq->ne[2] == 1 && wq->ne[3] == 1);
++    GGML_ASSERT(wk->ne[0] == n_embd && wk->ne[1] == n_head_kv * 256 && wk->ne[2] == 1 && wk->ne[3] == 1);
++    GGML_ASSERT(wv->ne[0] == n_embd && wv->ne[1] == n_head_kv * 256 && wv->ne[2] == 1 && wv->ne[3] == 1);
++    GGML_ASSERT(gate->type == GGML_TYPE_F32 && ggml_is_matrix(gate));
++    GGML_ASSERT(gate->ne[0] == n_embd_q && gate->ne[1] == n_tokens);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_q, n_tokens);
++    result->op     = GGML_OP_QWEN4_ATTN_PROJ;
++    result->src[0] = x;
++    result->src[1] = wq;
++    result->src[2] = wk;
++    result->src[3] = wv;
++    result->src[4] = q_gamma;
++    result->src[5] = k_gamma;
++    result->src[6] = pos;
++    result->src[7] = gate;
++    result->src[8] = k_out;
++    result->src[9] = v_out;
++
++    int32_t * op = (int32_t *) result->op_params;
++    memset(op, 0, GGML_MAX_OP_PARAMS);
++    op[0] = (int32_t) n_head;
++    op[1] = (int32_t) n_head_kv;
++    op[2] = (int32_t) n_rot;
++    memcpy(op + 3, &theta, sizeof(float));
++    memcpy(op + 4, &eps,   sizeof(float));
++    return result;
++}
++
+ struct ggml_tensor * ggml_moe_ffn_qwen4(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * cur,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index bc62319..84781dd 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -346,6 +346,46 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
+ // Qwen4 fused MoE: the shared-expert epilogue is adapted from gufo-org/gufo v0.40.0
+ // (MoeEpilogue* in src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp), MIT,
+ // Copyright (c) 2026 gufo contributors. See NOTICE at the repository root.
++// Fused attention projection: the QKV(+gate) GEMM with the head norm, the rope and the
++// key write folded into its epilogue is adapted from gufo v0.40.0 (MIT, AttentionF16Gemm /
++// DenseF16GEMMKernel). Opt-in until validated: LLAMA_HIP_QWEN4_ATTN_PROJ_FUSED=1, gfx1151
++// only, and only for whole 512-token prefill ubatches with f16 KV and unrotated caches.
++// Anything else keeps the current mul_mat + norm + rope graph.
++static bool qwen4_attn_proj_fused_enabled(const llama_hparams & hparams, const llama_cparams & cparams,
++        const llama_rope_params & rp, const ggml_tensor * cur, ggml_backend_dev_t dev) {
++    static const bool enabled = []() {
++        const char * v = getenv("LLAMA_HIP_QWEN4_ATTN_PROJ_FUSED");
++        return v && v[0] == '1';
++    }();
++    if (!enabled || !cur || cur->ne[1] < 512 || cur->ne[1] % 512 != 0) {
++        return false;
++    }
++    static const bool device_ok = [dev]() {
++        if (!dev) {
++            return false;
++        }
++        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++        if (!reg) {
++            return false;
++        }
++        using check_fn = int (*)();
++        const auto check = reinterpret_cast<check_fn>(
++                ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_attn_proj_device_ok"));
++        return check && check() == 1;
++    }();
++    if (!device_ok) {
++        return false;
++    }
++    // the kernel's rope is the plain NEOX pair rotation over 64 dims, no YaRN, no factors
++    if (rp.n_rot != 64 || rp.freq_scale != 1.0f || rp.ext_factor != 0.0f || rp.attn_factor != 1.0f ||
++            rp.factors != nullptr) {
++        return false;
++    }
++    (void) hparams;
++    (void) cparams;
++    return true;
++}
++
+ // P5: HC normalized streams in bf16. Default on for gfx1151 builds; the pre/post fusions
+ // consume the bf16 tensor directly.
+ static bool hc_bf16_streams() {
+@@ -1088,44 +1128,86 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * qsa_union = nullptr;
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &qsa_union) : nullptr;
+ 
+-    // Qwen3Next uses a single Q projection that outputs query + gate
+-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+-    cb(Qcur_full, "Qcur_full", il);
+-
+-    ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+-        ggml_element_size(Qcur_full) * n_embd_head * 2,
+-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
+-    cb(Qcur, "Qcur_reshaped", il);
+-
+-    Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+-    cb(Qcur, "Qcur_normed", il);
+-
+-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+-    cb(Kcur, "Kcur", il);
+-
+-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
+-    cb(Vcur, "Vcur", il);
+-
+-    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+-    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+-    cb(Kcur, "Kcur_normed", il);
++    const llama_rope_params rope_params = model.get_rope_params(cparams, il);
++    const bool fused = qwen4_attn_proj_fused_enabled(hparams, cparams, rope_params, cur,
++            model.dev_layer(il));
+ 
+-    ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
+-        ggml_element_size(Qcur_full) * n_embd_head * 2,
+-        ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
+-        ggml_element_size(Qcur_full) * n_embd_head);
+-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+-    cb(gate, "gate_reshaped", il);
++    ggml_tensor * Qcur  = nullptr;
++    ggml_tensor * gate  = nullptr;
++    ggml_tensor * Kcur  = nullptr;
++    ggml_tensor * Vcur  = nullptr;
++    ggml_tensor * Qcur_full = nullptr;
+ 
+-    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
++    if (fused) {
++        ggml_tensor * x = cur;
++        if (x->type != GGML_TYPE_F32) {
++            x = ggml_cast(ctx0, x, GGML_TYPE_F32);
++        }
++        ggml_tensor * gate_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_head * n_head, n_tokens);
++        ggml_tensor * k_out    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_embd_head * n_head_kv, n_tokens);
++        ggml_tensor * v_out    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_embd_head * n_head_kv, n_tokens);
++        // the op writes these in place and nothing produces them, so they must not be
++        // treated as graph inputs whose storage the scheduler may reuse
++        ggml_set_output(gate_out);
++        ggml_set_output(k_out);
++        ggml_set_output(v_out);
++        // the M-RoPE position input is [section][token]; text-only sections agree, and the
++        // kernel rotates with one position per token, so it reads section 0
++        ggml_tensor * pos0 = inp_pos->ne[0] == n_tokens ? inp_pos : ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
++        ggml_tensor * q_out = ggml_qwen4_attn_proj_fused(ctx0, x, model.layers[il].wq, model.layers[il].wk,
++                model.layers[il].wv, model.layers[il].attn_q_norm, model.layers[il].attn_k_norm, pos0,
++                gate_out, k_out, v_out,
++                n_head, n_head_kv, rope_params.n_rot, rope_params.freq_base, hparams.f_norm_rms_eps);
++        ggml_build_forward_expand(gf, q_out);
++        Qcur = ggml_reshape_3d(ctx0, q_out, n_embd_head, n_head, n_tokens);
++        Kcur = ggml_reshape_3d(ctx0, k_out, n_embd_head, n_head_kv, n_tokens);
++        Vcur = ggml_reshape_3d(ctx0, v_out, n_embd_head, n_head_kv, n_tokens);
++        gate = gate_out;
++        cb(Qcur, "Qcur_fused", il);
++        cb(Kcur, "Kcur_fused", il);
++        cb(gate, "gate_fused", il);
++    }
+ 
+-    // Apply IMRoPE
+-    Qcur = build_rope(Qcur, inp_pos, il);
+-    Kcur = build_rope(Kcur, inp_pos, il);
++    // Qwen3Next uses a single Q projection that outputs query + gate
++    if (!fused) Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
++    if (!fused) cb(Qcur_full, "Qcur_full", il);
++
++    if (!fused) {
++        Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
++            ggml_element_size(Qcur_full) * n_embd_head * 2,
++            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
++        cb(Qcur, "Qcur_reshaped", il);
++
++        Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
++        cb(Qcur, "Qcur_normed", il);
++
++        Kcur = build_lora_mm(model.layers[il].wk, cur);
++        cb(Kcur, "Kcur", il);
++
++        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
++        Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
++        cb(Kcur, "Kcur_normed", il);
++
++        gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
++            ggml_element_size(Qcur_full) * n_embd_head * 2,
++            ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
++            ggml_element_size(Qcur_full) * n_embd_head);
++        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
++        cb(gate, "gate_reshaped", il);
++
++        // Apply IMRoPE
++        Qcur = build_rope(Qcur, inp_pos, il);
++        Kcur = build_rope(Kcur, inp_pos, il);
++
++        cb(Qcur, "Qcur", il);
++        cb(Kcur, "Kcur", il);
++    }
+ 
+-    cb(Qcur, "Qcur", il);
+-    cb(Kcur, "Kcur", il);
+-    cb(Vcur, "Vcur", il);
++    if (!fused) {
++        Vcur = build_lora_mm(model.layers[il].wv, cur);
++        cb(Vcur, "Vcur", il);
++        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
++    }
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,373 @@
+From 8dc18ba5f9438b9ed56c4471f2498705302422a0 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sat, 5 Dec 2026 16:10:28 -0800
+Subject: [PATCH 12/42] ggml-cuda: cut Qwen4 prefill conversion/quant glue (GDN
+ output fused to Q8_1, HC SiLU->BF16; pp8192 +2.2%, pp16384 +2.5%)
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu   |  31 ++++++++-
+ ggml/src/ggml-cuda/dsv4-hc.cuh  |   3 +-
+ ggml/src/ggml-cuda/fusion.cu    | 113 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq.cu       |  17 ++++-
+ ggml/src/ggml-cuda/mmq.cuh      |  10 ++-
+ ggml/src/ggml-cuda/quantize.cu  |  53 +++++++++++++++
+ ggml/src/ggml-cuda/quantize.cuh |  12 ++++
+ 7 files changed, 232 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 621611c..0913708 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1,6 +1,9 @@
+ #include "common.cuh"
+ #include "dsv4-hc.cuh"
+ #include "convert.cuh"
++#if defined(GGML_USE_HIP)
++#include "unary.cuh"
++#endif
+ 
+ 
+ static constexpr int DSV4_HC = 4;
+@@ -606,11 +609,35 @@ static void qwen4_hc_bf16_gemm(ggml_backend_cuda_context & ctx, const ggml_tenso
+             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+ }
+ 
+-void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix) {
++static __global__ void qwen4_hc_silu_bf16(const float4 * input, qwen4_hc_bf16x4 * output, int64_t stride, int tokens) {
++    constexpr int groups = 256 / 4;
++    const int group = threadIdx.x % groups;
++    const int token = blockIdx.x * (blockDim.x / groups) + threadIdx.x / groups;
++    if (token >= tokens) {
++        return;
++    }
++    const float4 x = input[token * stride + group];
++    output[token * groups + group] = {{
++        ggml_cuda_cast<nv_bfloat16>(ggml_cuda_op_silu_single(x.x)),
++        ggml_cuda_cast<nv_bfloat16>(ggml_cuda_op_silu_single(x.y)),
++        ggml_cuda_cast<nv_bfloat16>(ggml_cuda_op_silu_single(x.z)),
++        ggml_cuda_cast<nv_bfloat16>(ggml_cuda_op_silu_single(x.w)),
++    }};
++}
++
++void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix,
++        const ggml_tensor * silu_input) {
+     const ggml_tensor * input = up->src[1];
+     ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(), ggml_nelements(input));
+     ggml_cuda_pool_alloc<nv_bfloat16> gate(ctx.pool(), ggml_nelements(up));
+-    ggml_get_to_bf16_cuda(GGML_TYPE_F32)(input->data, activation.get(), ggml_nelements(input), ctx.stream());
++    if (silu_input) {
++        const int tokens = input->ne[1];
++        qwen4_hc_silu_bf16<<<(tokens + 3) / 4, 256, 0, ctx.stream()>>>(
++                (const float4 *) silu_input->data, (qwen4_hc_bf16x4 *) activation.get(),
++                silu_input->nb[1] / sizeof(float4), tokens);
++    } else {
++        ggml_get_to_bf16_cuda(GGML_TYPE_F32)(input->data, activation.get(), ggml_nelements(input), ctx.stream());
++    }
+     qwen4_hc_bf16_gemm(ctx, up, activation.get(), gate.get());
+ 
+     const ggml_cuda_kernel_launch_params launch_params(dim3(2, mix->ne[1]), dim3(256), 0, ctx.stream());
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index d120474..a88669b 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -13,5 +13,6 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+         ggml_tensor * down = nullptr);
+ 
+ #if defined(GGML_USE_HIP)
+-void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix);
++void ggml_cuda_op_qwen4_hc_gate_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * up, ggml_tensor * mix,
++        const ggml_tensor * silu_input = nullptr);
+ #endif
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 829fa65..402e520 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -13,6 +13,7 @@
+ #include "mmvq.cuh"
+ #include "moe-weighted-reduction.cuh"
+ #include "norm.cuh"
++#include "quantize.cuh"
+ #include "rope.cuh"
+ #include "snake.cuh"
+ #include "softcap.cuh"
+@@ -2144,6 +2145,84 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
+ }
+ 
+ #if defined(GGML_USE_HIP)
++static int ggml_cuda_try_fuse_qwen4_gdn_quant(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
++    static const bool enabled = [] {
++        const char * env = getenv("LLAMA_HIP_QWEN4_GDN_QUANT");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled || ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151 ||
++        i + 5 >= graph->n_nodes || graph->nodes[i]->op != GGML_OP_RMS_NORM) {
++        return 0;
++    }
++
++    const ggml_tensor * norm = graph->nodes[i];
++    const ggml_tensor * gamma_mul = graph->nodes[i + 1];
++    int gate_index = i + 2;
++    while (gate_index < graph->n_nodes && gate_index < i + 4 && graph->nodes[gate_index]->op == GGML_OP_VIEW) {
++        ++gate_index;
++    }
++    const int out = gate_index + 3;
++    if (out >= graph->n_nodes) {
++        return 0;
++    }
++
++    const ggml_tensor * sigmoid = graph->nodes[gate_index];
++    const ggml_tensor * mul = graph->nodes[gate_index + 1];
++    const ggml_tensor * flat = graph->nodes[gate_index + 2];
++    ggml_tensor * mm = graph->nodes[out];
++    if (gamma_mul->op != GGML_OP_MUL || gamma_mul->src[0] != norm ||
++        sigmoid->op != GGML_OP_UNARY || ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
++        mul->op != GGML_OP_MUL || mul->src[0] != gamma_mul || mul->src[1] != sigmoid ||
++        flat->op != GGML_OP_RESHAPE || flat->src[0] != mul ||
++        mm->op != GGML_OP_MUL_MAT || mm->src[1] != flat) {
++        return 0;
++    }
++
++    const ggml_tensor * x = norm->src[0];
++    const ggml_tensor * gamma = gamma_mul->src[1];
++    const ggml_tensor * gate = sigmoid->src[0];
++    const ggml_tensor * weight = mm->src[0];
++    if (!x->view_src || x->view_src->op != GGML_OP_GATED_DELTA_NET || x->view_offs != 0 ||
++        (gate_index > i + 2 && gate != graph->nodes[gate_index - 1]) ||
++        gate->type != GGML_TYPE_F32 || gate->nb[0] != sizeof(float) || gate->nb[1] != 128*sizeof(float) ||
++        gate->nb[2] < 4096*sizeof(float) || gate->nb[2] % 16 != 0 ||
++        (gate->ne[3] > 1 && gate->nb[3] != gate->ne[2]*gate->nb[2]) ||
++        (reinterpret_cast<uintptr_t>(gate->data) & 15) != 0 ||
++        x->ne[0] != 128 || x->ne[1] != 32 || x->ne[2] < 128 || flat->ne[0] != 4096 ||
++        !ggml_is_matrix(flat) || !ggml_are_same_shape(x, gate) ||
++        gamma->ne[0] != 128 || ggml_nelements(gamma) != 128 ||
++        weight->type != GGML_TYPE_Q4_K || !ggml_is_matrix(weight) || !ggml_is_contiguous(weight) ||
++        !strstr(weight->name, ".ssm_out.weight") ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
++        ggml_prec_get_acc(mm) != GGML_PREC_UNDEFINED || ggml_prec_get_src(mm, 1) != GGML_PREC_UNDEFINED ||
++        !ggml_cuda_should_use_mmq(weight->type, ggml_cuda_info().devices[ctx->device].cc, flat->ne[1], 0)) {
++        return 0;
++    }
++    for (const ggml_tensor * t : { x, gamma, flat, (const ggml_tensor *) mm }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
++            (reinterpret_cast<uintptr_t>(t->data) & 15) != 0) {
++            return 0;
++        }
++    }
++
++    // Views of the combined QKVZ projection are metadata and still refer
++    // to the original allocation. Only validate elision of compute nodes.
++    const int nodes[] = { i, i + 1, gate_index, gate_index + 1, gate_index + 2, out };
++    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY,
++                           GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
++    if (!ggml_can_fuse_subgraph_ext(graph, nodes, 6, ops, &out, 1) ||
++        !ggml_cuda_check_fusion_memory_ranges(graph, i, out - i + 1, &out, 1)) {
++        return 0;
++    }
++
++    const ggml_cuda_qwen4_gdn_quant args = {
++        (const float *) x->data, (const float *) gamma->data, (const float *) gate->data,
++        int64_t(gate->nb[2] / sizeof(float)), ggml_get_op_params_f32(norm, 0),
++    };
++    ggml_cuda_mul_mat_q(*ctx, weight, flat, nullptr, mm, nullptr, &args);
++    return out - i;
++}
++
+ // The two HC projections use BF16 weights and the native BF16-output BLAS
+ // path. Honor precision overrides and leave all other matmul dispatches alone.
+ static bool ggml_cuda_qwen4_hc_bf16_projection(
+@@ -2187,6 +2266,33 @@ static bool ggml_cuda_match_qwen4_hc_gate_mix(const ggml_cgraph * cgraph, int i,
+         ggml_cuda_qwen4_hc_bf16_projection(cgraph->nodes[i], device, 256, 8192);
+ }
+ 
++static bool ggml_cuda_match_qwen4_hc_silu(const ggml_cgraph * graph, int i, int device) {
++    static const bool enabled = [] {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_SILU_BF16");
++        return !(env && env[0] == '0');
++    }();
++    const ggml_tensor * silu = graph->nodes[i];
++    if (!enabled || silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
++        !ggml_cuda_match_qwen4_hc_gate_mix(graph, i + 1, device)) {
++        return false;
++    }
++
++    const ggml_tensor * input = silu->src[0];
++    const ggml_tensor * up = graph->nodes[i + 1];
++    const ggml_tensor * mix = graph->nodes[i + 3];
++    if (up->src[1] != silu || input->type != GGML_TYPE_F32 || !ggml_is_matrix(input) ||
++        input->nb[0] != sizeof(float) || input->nb[1] % 16 != 0 ||
++        ((reinterpret_cast<uintptr_t>(input->data) | reinterpret_cast<uintptr_t>(mix->data) |
++          reinterpret_cast<uintptr_t>(mix->src[0]->data)) & 15) != 0) {
++        return false;
++    }
++
++    const int out = i + 3;
++    return ggml_can_fuse_subgraph(graph, i,
++                { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { out }) &&
++           ggml_cuda_check_fusion_memory_ranges(graph, i, 4, &out, 1);
++}
++
+ static bool ggml_cuda_match_qwen4_hc_norm_projection(const ggml_cgraph * cgraph, int i, int device) {
+     static const bool enabled = []() {
+         const char * env = getenv("LLAMA_HIP_QWEN4_HC_POST_BF16");
+@@ -2275,6 +2381,13 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ #if defined(GGML_USE_HIP)
++    if (int n = ggml_cuda_try_fuse_qwen4_gdn_quant(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++    if (ggml_cuda_match_qwen4_hc_silu(cgraph, i, cuda_ctx->device)) {
++        ggml_cuda_op_qwen4_hc_gate_mix(*cuda_ctx, cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i]->src[0]);
++        return 3;
++    }
+     if (ggml_cuda_match_qwen4_hc_gate_mix(cgraph, i, cuda_ctx->device)) {
+         const int out = i + 2;
+         const ggml_tensor * mix = cgraph->nodes[out];
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 8cbb011..169cf08 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -172,7 +172,11 @@ static int ggml_cuda_mmq_get_J_best(
+ 
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion) {
++        const ggml_cuda_mm_fusion_args_host * fusion
++#ifdef GGML_USE_HIP
++        , const ggml_cuda_qwen4_gdn_quant * qwen4_gdn
++#endif
++        ) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+@@ -296,8 +300,15 @@ void ggml_cuda_mul_mat_q(
+                                         ne11, ne12, ne13, stream);
+ 
+             } else {
+-                quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+-                                       ne11, ne12, ne13, stream);
++#ifdef GGML_USE_HIP
++                if (qwen4_gdn) {
++                    ggml_cuda_quantize_qwen4_gdn(*qwen4_gdn, src1_q8_1.get(), ne11, stream);
++                } else
++#endif
++                {
++                    quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
++                                           ne11, ne12, ne13, stream);
++                }
+             }
+             CUDA_CHECK(cudaGetLastError());
+         }
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 486a0cb..c16948c 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -1721,9 +1721,17 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+ 
+ // -------------------------------------------------------------------------------------------------------------------------
+ 
++#ifdef GGML_USE_HIP
++struct ggml_cuda_qwen4_gdn_quant;
++#endif
++
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++        const ggml_cuda_mm_fusion_args_host * fusion = nullptr
++#ifdef GGML_USE_HIP
++        , const ggml_cuda_qwen4_gdn_quant * qwen4_gdn = nullptr
++#endif
++        );
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+ 
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index f13791f..16cc8ad 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -729,6 +729,59 @@ void quantize_mmq_q8_1_cuda(
+     });
+ }
+ 
++#ifdef GGML_USE_HIP
++// A wave reads one GDN head. RMS uses the same 32-lane float4 reduction
++// as the unfused norm. Each eight-lane group then writes one DS4 sub-block.
++static __global__ void qwen4_gdn_rms_sigmoid_quantize(
++        const ggml_cuda_qwen4_gdn_quant args, block_q8_1_mmq * dst, int tokens) {
++    constexpr int heads = 32;
++    constexpr int width = 128;
++    const int lane = threadIdx.x % 32;
++    const int head = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32;
++    const int token = blockIdx.x;
++    const int index = (token * heads + head) * (width / 4) + lane;
++
++    const float4 x = quantize_load4(args.output, index);
++    const float4 g = quantize_load4(args.gate + token * args.gate_stride, head * (width / 4) + lane);
++    const float4 w = quantize_load4(args.gamma, lane);
++    const float sum = warp_reduce_sum<32>(x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w);
++    const float scale = rsqrtf(sum / width + args.eps);
++    const float4 v = make_float4(
++        ((scale*x.x)*w.x) * (1.0f / (1.0f + expf(-g.x))),
++        ((scale*x.y)*w.y) * (1.0f / (1.0f + expf(-g.y))),
++        ((scale*x.z)*w.z) * (1.0f / (1.0f + expf(-g.z))),
++        ((scale*x.w)*w.w) * (1.0f / (1.0f + expf(-g.w))));
++
++    float amax = fabsf(v.x);
++    amax = fmaxf(amax, fabsf(v.y));
++    amax = fmaxf(amax, fabsf(v.z));
++    amax = fmaxf(amax, fabsf(v.w));
++#pragma unroll
++    for (int offset = 4; offset > 0; offset >>= 1) {
++        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, 32));
++    }
++
++    const float d_inv = 127.0f / amax;
++    const char4 q = make_char4(roundf(v.x*d_inv), roundf(v.y*d_inv), roundf(v.z*d_inv), roundf(v.w*d_inv));
++    const float d = 1.0f / d_inv;
++    int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
++#pragma unroll
++    for (int offset = 4; offset > 0; offset >>= 1) {
++        sum_q += ggml_cuda_shfl_xor(sum_q, offset, 32);
++    }
++
++    auto & block = dst[head * tokens + token];
++    ((char4 *) block.qs)[lane] = q;
++    if (lane % 8 == 0) {
++        block.ds4[lane / 8] = make_half2(d, d * float(sum_q));
++    }
++}
++
++void ggml_cuda_quantize_qwen4_gdn(const ggml_cuda_qwen4_gdn_quant & args, void * dst, int tokens, cudaStream_t stream) {
++    qwen4_gdn_rms_sigmoid_quantize<<<dim3(tokens, 8), 128, 0, stream>>>(args, (block_q8_1_mmq *) dst, tokens);
++}
++#endif
++
+ #ifdef GGML_USE_HIP
+ void ggml_cuda_quantize_qwen4_swiglu(const float * gate, const float * up, void * quant, ggml_type down_type,
+         int width, int width_padded, int routes, cudaStream_t stream) {
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index a73c1f1..4a5f256 100644
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -18,6 +18,18 @@ void quantize_row_q8_1_cuda(
+         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+ 
++#ifdef GGML_USE_HIP
++struct ggml_cuda_qwen4_gdn_quant {
++    const float * output;
++    const float * gamma;
++    const float * gate;
++    int64_t gate_stride;
++    float eps;
++};
++
++void ggml_cuda_quantize_qwen4_gdn(const ggml_cuda_qwen4_gdn_quant & args, void * dst, int tokens, cudaStream_t stream);
++#endif
++
+ void quantize_mmq_q8_1_cuda(
+         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
+         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+-- 
+2.43.0
+

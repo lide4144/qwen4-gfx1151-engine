@@ -1,0 +1,589 @@
+diff --git a/ggml/src/ggml-cuda/mmvf-splitk.cu b/ggml/src/ggml-cuda/mmvf-splitk.cu
+index 748b08c..2cae5ae 100644
+--- a/ggml/src/ggml-cuda/mmvf-splitk.cu
++++ b/ggml/src/ggml-cuda/mmvf-splitk.cu
+@@ -10,9 +10,14 @@
+ // Qwen4 decode.  The generic MMVF kernel assigns one workgroup to one output
+ // row, which is a poor fit for both shape families below.
+ //
++// The kernels take up to MMVF_MAX_BATCH_SIZE (8) input columns: the weight row
++// is read once and every column reuses it.  That matters for MTP verification,
++// where the batch has n_max+1 tokens and the generic kernel is the only option
++// otherwise.
++//
+ // Only the FP32 accumulation order changes.  Every partial sum and the final
+-// reduction stay in FP32, but the result is not bit-identical to
+-// mul_mat_vec_f: the last K elements are grouped differently.
++// reduction stay in FP32, but the result is not bit-identical to mul_mat_vec_f:
++// the last K elements are grouped differently.
+ //
+ // LLAMA_HIP_MATVEC_SPLITK=0 disables both paths.  A positive value forces that
+ // number of K splits (for experiments); the default is shape-based.
+@@ -37,56 +42,42 @@ static int mmvf_splitk_forced() {
+     return forced;
+ }
+ 
+-// 128-bit weight load, eight BF16 (or FP32) values, accumulated in the same
+-// left-to-right order regardless of the split factor.  Keeping the FMA chain
+-// (instead of a tree) also keeps the result stable across split counts.
++// Eight weights in one 128-bit load (BF16) or two 128-bit loads (FP32).  The
++// registers are loaded once per K step and reused for every input column.
++template <typename T> struct mmvf_x8;
++
++template <> struct mmvf_x8<float> {
++    float4 a;
++    float4 b;
++};
++
++template <> struct mmvf_x8<nv_bfloat16> {
++    uint4 v;
++};
++
+ template <typename T>
+-static __device__ __forceinline__ float mmvf_dot8(const T * __restrict__ x, const float * __restrict__ y) {
+-    float sum = 0.0f;
++static __device__ __forceinline__ mmvf_x8<T> mmvf_load_x8(const T * __restrict__ p) {
++    mmvf_x8<T> r;
+     if constexpr (std::is_same_v<T, nv_bfloat16>) {
+-        const uint4 xv = *reinterpret_cast<const uint4 *>(x);
+-        const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&xv);
+-        const float4 y0 = *reinterpret_cast<const float4 *>(y);
+-        const float4 y1 = *reinterpret_cast<const float4 *>(y + 4);
+-        const float2 f0 = ggml_cuda_cast<float2>(h[0]);
+-        const float2 f1 = ggml_cuda_cast<float2>(h[1]);
+-        const float2 f2 = ggml_cuda_cast<float2>(h[2]);
+-        const float2 f3 = ggml_cuda_cast<float2>(h[3]);
+-        sum = __fmaf_rn(f0.x, y0.x, sum);
+-        sum = __fmaf_rn(f0.y, y0.y, sum);
+-        sum = __fmaf_rn(f1.x, y0.z, sum);
+-        sum = __fmaf_rn(f1.y, y0.w, sum);
+-        sum = __fmaf_rn(f2.x, y1.x, sum);
+-        sum = __fmaf_rn(f2.y, y1.y, sum);
+-        sum = __fmaf_rn(f3.x, y1.z, sum);
+-        sum = __fmaf_rn(f3.y, y1.w, sum);
++        r.v = *reinterpret_cast<const uint4 *>(p);
+     } else {
+-        const float4 x0 = *reinterpret_cast<const float4 *>(x);
+-        const float4 x1 = *reinterpret_cast<const float4 *>(x + 4);
+-        const float4 y0 = *reinterpret_cast<const float4 *>(y);
+-        const float4 y1 = *reinterpret_cast<const float4 *>(y + 4);
+-        sum = __fmaf_rn(x0.x, y0.x, sum);
+-        sum = __fmaf_rn(x0.y, y0.y, sum);
+-        sum = __fmaf_rn(x0.z, y0.z, sum);
+-        sum = __fmaf_rn(x0.w, y0.w, sum);
+-        sum = __fmaf_rn(x1.x, y1.x, sum);
+-        sum = __fmaf_rn(x1.y, y1.y, sum);
+-        sum = __fmaf_rn(x1.z, y1.z, sum);
+-        sum = __fmaf_rn(x1.w, y1.w, sum);
++        r.a = *reinterpret_cast<const float4 *>(p);
++        r.b = *reinterpret_cast<const float4 *>(p + 4);
+     }
+-    return sum;
++    return r;
+ }
+ 
++// Left-to-right FMA chain: the order does not depend on the split factor, so
++// the result is stable across split counts.
+ template <typename T>
+-static __device__ __forceinline__ float mmvf_dot8_pre(const T * __restrict__ x, const float4 y0, const float4 y1) {
++static __device__ __forceinline__ float mmvf_dot8_x(const mmvf_x8<T> & x, const float4 y0, const float4 y1) {
++    float sum = 0.0f;
+     if constexpr (std::is_same_v<T, nv_bfloat16>) {
+-        const uint4 xv = *reinterpret_cast<const uint4 *>(x);
+-        const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&xv);
++        const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&x.v);
+         const float2 f0 = ggml_cuda_cast<float2>(h[0]);
+         const float2 f1 = ggml_cuda_cast<float2>(h[1]);
+         const float2 f2 = ggml_cuda_cast<float2>(h[2]);
+         const float2 f3 = ggml_cuda_cast<float2>(h[3]);
+-        float sum = 0.0f;
+         sum = __fmaf_rn(f0.x, y0.x, sum);
+         sum = __fmaf_rn(f0.y, y0.y, sum);
+         sum = __fmaf_rn(f1.x, y0.z, sum);
+@@ -95,30 +86,27 @@ static __device__ __forceinline__ float mmvf_dot8_pre(const T * __restrict__ x,
+         sum = __fmaf_rn(f2.y, y1.y, sum);
+         sum = __fmaf_rn(f3.x, y1.z, sum);
+         sum = __fmaf_rn(f3.y, y1.w, sum);
+-        return sum;
+     } else {
+-        const float4 x0 = *reinterpret_cast<const float4 *>(x);
+-        const float4 x1 = *reinterpret_cast<const float4 *>(x + 4);
+-        float sum = 0.0f;
+-        sum = __fmaf_rn(x0.x, y0.x, sum);
+-        sum = __fmaf_rn(x0.y, y0.y, sum);
+-        sum = __fmaf_rn(x0.z, y0.z, sum);
+-        sum = __fmaf_rn(x0.w, y0.w, sum);
+-        sum = __fmaf_rn(x1.x, y1.x, sum);
+-        sum = __fmaf_rn(x1.y, y1.y, sum);
+-        sum = __fmaf_rn(x1.z, y1.z, sum);
+-        sum = __fmaf_rn(x1.w, y1.w, sum);
+-        return sum;
++        sum = __fmaf_rn(x.a.x, y0.x, sum);
++        sum = __fmaf_rn(x.a.y, y0.y, sum);
++        sum = __fmaf_rn(x.a.z, y0.z, sum);
++        sum = __fmaf_rn(x.a.w, y0.w, sum);
++        sum = __fmaf_rn(x.b.x, y1.x, sum);
++        sum = __fmaf_rn(x.b.y, y1.y, sum);
++        sum = __fmaf_rn(x.b.z, y1.z, sum);
++        sum = __fmaf_rn(x.b.w, y1.w, sum);
+     }
++    return sum;
+ }
+ 
+ // Tall-skinny class, e.g. hc_*_down_inject [K=8192, N=260] and
+ // ffn_gate_inp [K=2048, N=256].  Two rows share a workgroup: the input vector
+ // is loaded once for both rows and the block reduction is amortized.
+-template <typename T, int R>
++template <typename T, int R, int C>
+ static __global__ void mmvf_splitk_stage1(
+         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ partial,
+-        const int K, const int nrows, const int stride_row, const int chunk, const int splits) {
++        const int K, const int nrows, const int stride_row, const int stride_col_y,
++        const int chunk, const int splits) {
+     const int row0 = blockIdx.x*R;
+     const int sp   = blockIdx.y;
+     const int tid  = threadIdx.x;
+@@ -126,21 +114,34 @@ static __global__ void mmvf_splitk_stage1(
+     const int k0 = sp*chunk;
+     const int k1 = min(k0 + chunk, K);
+ 
+-    float sums[R];
++    float sums[R][C];
+ #pragma unroll
+     for (int r = 0; r < R; ++r) {
+-        sums[r] = 0.0f;
++#pragma unroll
++        for (int c = 0; c < C; ++c) {
++            sums[r][c] = 0.0f;
++        }
+     }
+ 
+     constexpr int vec = 8;
+     for (int k = k0 + tid*vec; k < k1; k += blockDim.x*vec) {
+-        const float4 y0 = *reinterpret_cast<const float4 *>(y + k);
+-        const float4 y1 = *reinterpret_cast<const float4 *>(y + k + 4);
++        mmvf_x8<T> xv[R];
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+             if (row0 + r < nrows) {
+-                const T * xrow = x + (int64_t) (row0 + r)*stride_row;
+-                sums[r] += mmvf_dot8_pre(xrow + k, y0, y1);
++                xv[r] = mmvf_load_x8(x + (int64_t) (row0 + r)*stride_row + k);
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < C; ++c) {
++            const float * yc = y + (int64_t) c*stride_col_y + k;
++            const float4 y0 = *reinterpret_cast<const float4 *>(yc);
++            const float4 y1 = *reinterpret_cast<const float4 *>(yc + 4);
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++                if (row0 + r < nrows) {
++                    sums[r][c] += mmvf_dot8_x(xv[r], y0, y1);
++                }
+             }
+         }
+     }
+@@ -150,12 +151,15 @@ static __global__ void mmvf_splitk_stage1(
+     const int warp   = tid / warp_size;
+     const int nwarps = (blockDim.x + warp_size - 1) / warp_size;
+ 
+-    __shared__ float smem[R][8];
++    __shared__ float smem[R][C][8];
+ #pragma unroll
+     for (int r = 0; r < R; ++r) {
+-        sums[r] = warp_reduce_sum<warp_size, true>(sums[r]);
+-        if (lane == 0) {
+-            smem[r][warp] = sums[r];
++#pragma unroll
++        for (int c = 0; c < C; ++c) {
++            sums[r][c] = warp_reduce_sum<warp_size, true>(sums[r][c]);
++            if (lane == 0) {
++                smem[r][c][warp] = sums[r][c];
++            }
+         }
+     }
+     __syncthreads();
+@@ -163,31 +167,41 @@ static __global__ void mmvf_splitk_stage1(
+     if (warp == 0) {
+ #pragma unroll
+         for (int r = 0; r < R; ++r) {
+-            float v = lane < nwarps ? smem[r][lane] : 0.0f;
+-            v = warp_reduce_sum<warp_size, true>(v);
+-            if (lane == 0 && row0 + r < nrows) {
+-                partial[(int64_t) (row0 + r)*splits + sp] = v;
++            if (row0 + r >= nrows) {
++                continue;
++            }
++#pragma unroll
++            for (int c = 0; c < C; ++c) {
++                float v = lane < nwarps ? smem[r][c][lane] : 0.0f;
++                v = warp_reduce_sum<warp_size, true>(v);
++                if (lane == 0) {
++                    partial[((int64_t) (row0 + r)*splits + sp)*C + c] = v;
++                }
+             }
+         }
+     }
+ }
+ 
+ static __global__ void mmvf_splitk_reduce(
+-        const float * __restrict__ partial, float * __restrict__ dst, const int nrows, const int splits) {
+-    const int row = blockIdx.x*blockDim.x + threadIdx.x;
+-    if (row >= nrows) {
++        const float * __restrict__ partial, float * __restrict__ dst,
++        const int nrows, const int ncols, const int splits, const int stride_col_dst) {
++    const int idx = blockIdx.x*blockDim.x + threadIdx.x;
++    if (idx >= nrows*ncols) {
+         return;
+     }
++    const int row = idx / ncols;
++    const int col = idx - row*ncols;
+     float sum = 0.0f;
+     for (int i = 0; i < splits; ++i) {
+-        sum += partial[(int64_t) row*splits + i];
++        sum += partial[((int64_t) row*splits + i)*ncols + col];
+     }
+-    dst[row] = sum;
++    dst[(int64_t) row + (int64_t) col*stride_col_dst] = sum;
+ }
+ 
+-template <typename T>
++template <typename T, int C>
+ static bool mmvf_splitk_launch(
+-        const T * x, const float * y, float * dst, const int64_t K, const int64_t nrows, const int64_t stride_row,
++        const T * x, const float * y, float * dst, const int64_t K, const int64_t nrows,
++        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+         int splits, ggml_cuda_pool & pool, cudaStream_t stream) {
+     constexpr int vec = 8;
+ 
+@@ -212,41 +226,45 @@ static bool mmvf_splitk_launch(
+     }
+ 
+     const int rows_per_block = nrows >= 64 ? 2 : 1;
+-    const int64_t n_partial = nrows * splits;
++    const int64_t n_partial = nrows * splits * C;
+ 
+     ggml_cuda_pool_alloc<float> partial(pool, (size_t) n_partial);
+     float * partial_ptr = partial.get();
+ 
+     const dim3 grid((unsigned) ((nrows + rows_per_block - 1) / rows_per_block), (unsigned) splits);
+     if (rows_per_block == 2) {
+-        mmvf_splitk_stage1<T, 2><<<grid, threads, 0, stream>>>(
+-            x, y, partial_ptr, (int) K, (int) nrows, (int) stride_row, chunk, splits);
++        mmvf_splitk_stage1<T, 2, C><<<grid, threads, 0, stream>>>(
++            x, y, partial_ptr, (int) K, (int) nrows, (int) stride_row, (int) stride_col_y, chunk, splits);
+     } else {
+-        mmvf_splitk_stage1<T, 1><<<grid, threads, 0, stream>>>(
+-            x, y, partial_ptr, (int) K, (int) nrows, (int) stride_row, chunk, splits);
++        mmvf_splitk_stage1<T, 1, C><<<grid, threads, 0, stream>>>(
++            x, y, partial_ptr, (int) K, (int) nrows, (int) stride_row, (int) stride_col_y, chunk, splits);
+     }
+-    mmvf_splitk_reduce<<<(unsigned) ((nrows + 255) / 256), 256, 0, stream>>>(
+-        partial_ptr, dst, (int) nrows, splits);
++    const int64_t n_out = nrows * C;
++    mmvf_splitk_reduce<<<(unsigned) ((n_out + 255) / 256), 256, 0, stream>>>(
++        partial_ptr, dst, (int) nrows, C, splits, (int) stride_col_dst);
+     return true;
+ }
+ 
+ // Wide short-K class, e.g. hc_attn_up / hc_ffn_up [K=256, N=8192].  A warp
+-// handles one row with 128-bit weight loads; eight warps share a workgroup and
+-// stage the single input vector in LDS.  This replaces 8192 one-row
+-// workgroups with 1024 workgroups and cuts input reads by 8x.
+-template <typename T>
++// handles one row with 128-bit weight loads and accumulates every input
++// column; eight warps share a workgroup and stage the input vectors in LDS.
++// This replaces 8192 one-row workgroups with 1024 workgroups, cuts input reads
++// by 8x, and reuses each weight load for all C columns.
++template <typename T, int C>
+ static __global__ void mmvf_wide_rows(
+         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+-        const int K, const int nrows, const int stride_row) {
++        const int K, const int nrows, const int stride_row, const int stride_col_y, const int stride_col_dst) {
+     constexpr int warp_size = 32;
+     constexpr int rows_per_block = 8;
+     constexpr int vec = 8;
+ 
+-    __shared__ float ys[512];
+-
++    extern __shared__ float ys[];
+     const int tid = threadIdx.x;
+-    for (int i = tid*4; i < K; i += blockDim.x*4) {
+-        *reinterpret_cast<float4 *>(ys + i) = *reinterpret_cast<const float4 *>(y + i);
++    for (int i = tid*4; i < C*K; i += blockDim.x*4) {
++        const int c = i / K;
++        const int k = i - c*K;
++        *reinterpret_cast<float4 *>(ys + i) =
++            *reinterpret_cast<const float4 *>(y + (int64_t) c*stride_col_y + k);
+     }
+     __syncthreads();
+ 
+@@ -258,19 +276,29 @@ static __global__ void mmvf_wide_rows(
+     }
+ 
+     const T * __restrict__ xrow = x + (int64_t) row*stride_row;
+-    float sum = 0.0f;
++    float sums[C] = {};
+     for (int k = lane*vec; k < K; k += warp_size*vec) {
+-        sum += mmvf_dot8(xrow + k, ys + k);
++        const mmvf_x8<T> xv = mmvf_load_x8(xrow + k);
++#pragma unroll
++        for (int c = 0; c < C; ++c) {
++            const float4 y0 = *reinterpret_cast<const float4 *>(ys + c*K + k);
++            const float4 y1 = *reinterpret_cast<const float4 *>(ys + c*K + k + 4);
++            sums[c] += mmvf_dot8_x(xv, y0, y1);
++        }
+     }
+-    sum = warp_reduce_sum<warp_size, true>(sum);
+-    if (lane == 0) {
+-        dst[row] = sum;
++#pragma unroll
++    for (int c = 0; c < C; ++c) {
++        const float s = warp_reduce_sum<warp_size, true>(sums[c]);
++        if (lane == 0) {
++            dst[(int64_t) row + (int64_t) c*stride_col_dst] = s;
++        }
+     }
+ }
+ 
+-template <typename T>
++template <typename T, int C>
+ static bool mmvf_wide_launch(
+-        const T * x, const float * y, float * dst, const int64_t K, const int64_t nrows, const int64_t stride_row,
++        const T * x, const float * y, float * dst, const int64_t K, const int64_t nrows,
++        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
+         cudaStream_t stream) {
+     constexpr int vec = 8;
+     if (K % vec != 0 || (K % 4) != 0 || stride_row % vec != 0 || K > 512 || nrows < 512 || nrows > 65536) {
+@@ -278,10 +306,70 @@ static bool mmvf_wide_launch(
+     }
+     constexpr int rows_per_block = 8;
+     const dim3 grid((unsigned) ((nrows + rows_per_block - 1) / rows_per_block));
+-    mmvf_wide_rows<T><<<grid, 256, 0, stream>>>(x, y, dst, (int) K, (int) nrows, (int) stride_row);
++    const size_t shmem = (size_t) C*K*sizeof(float);
++    mmvf_wide_rows<T, C><<<grid, 256, shmem, stream>>>(
++        x, y, dst, (int) K, (int) nrows, (int) stride_row, (int) stride_col_y, (int) stride_col_dst);
+     return true;
+ }
+ 
++template <typename T>
++static bool mmvf_splitk_dispatch(
++        const T * x, const float * y, float * dst, const int64_t K, const int64_t N,
++        const int64_t ncols, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
++        ggml_cuda_pool & pool, cudaStream_t stream) {
++    // Many output rows, one short input vector (hc_*_up).
++    const bool wide = K >= 64 && K <= 512 && N >= 512;
++    {
++        static const bool dbg = std::getenv("LLAMA_HIP_MATVEC_SPLITK_DEBUG") != nullptr;
++        if (dbg) {
++            fprintf(stderr, "MMVFDBG %s K=%lld N=%lld C=%lld\n", wide ? "wide" : "splitk",
++                    (long long) K, (long long) N, (long long) ncols);
++        }
++    }
++    if (wide) {
++        switch (ncols) {
++            case 1: return mmvf_wide_launch<T, 1>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 2: return mmvf_wide_launch<T, 2>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 3: return mmvf_wide_launch<T, 3>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 4: return mmvf_wide_launch<T, 4>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 5: return mmvf_wide_launch<T, 5>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 6: return mmvf_wide_launch<T, 6>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 7: return mmvf_wide_launch<T, 7>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            case 8: return mmvf_wide_launch<T, 8>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, stream);
++            default: return false;
++        }
++    }
++
++    if (K < 1024 || N < 32 || N > 512) {
++        return false;
++    }
++
++    int splits = mmvf_splitk_forced();
++    if (splits < 0) {
++        // N=256..260 and K=8192 is the dominant decode shape; four splits give
++        // ~1000 workgroups.  Small-N shapes need more splits to fill 40 CUs.
++        splits = N <= 128 ? 8 : 4;
++        if (K <= 2048 && N > 256) {
++            splits = 2;
++        }
++    }
++    if (splits < 1 || splits > 16) {
++        return false;
++    }
++
++    switch (ncols) {
++        case 1: return mmvf_splitk_launch<T, 1>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 2: return mmvf_splitk_launch<T, 2>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 3: return mmvf_splitk_launch<T, 3>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 4: return mmvf_splitk_launch<T, 4>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 5: return mmvf_splitk_launch<T, 5>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 6: return mmvf_splitk_launch<T, 6>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 7: return mmvf_splitk_launch<T, 7>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        case 8: return mmvf_splitk_launch<T, 8>(x, y, dst, K, N, stride_row, stride_col_y, stride_col_dst, splits, pool, stream);
++        default: return false;
++    }
++}
++
+ bool ggml_cuda_mul_mat_vec_f_splitk(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+@@ -302,14 +390,16 @@ bool ggml_cuda_mul_mat_vec_f_splitk(
+         return false;
+     }
+ 
+-    const int64_t K = src0->ne[0];
+-    const int64_t N = src0->ne[1];
++    const int64_t K     = src0->ne[0];
++    const int64_t N     = src0->ne[1];
++    const int64_t ncols = src1->ne[1];
+ 
+-    // Many output rows, one short input vector (hc_*_up).
+-    const bool wide = K >= 64 && K <= 512 && N >= 512;
++    if (ncols < 1 || ncols > 8 || src1->ne[2] != 1 || src1->ne[3] != 1) {
++        return false;
++    }
+     if (src0->ne[2] != 1 || src0->ne[3] != 1 ||
+-        src1->ne[0] != K || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+-        dst->ne[0]  != N || dst->ne[1]  != 1 || dst->ne[2]  != 1 || dst->ne[3]  != 1) {
++        src1->ne[0] != K ||
++        dst->ne[0]  != N || dst->ne[1]  != ncols || dst->ne[2]  != 1 || dst->ne[3]  != 1) {
+         return false;
+     }
+ 
+@@ -326,38 +416,18 @@ bool ggml_cuda_mul_mat_vec_f_splitk(
+         return false;
+     }
+ 
+-    const int64_t stride_row = src0->nb[1] / ts;
+-
+-    if (wide) {
+-        if (src0->type == GGML_TYPE_F32) {
+-            return mmvf_wide_launch<float>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+-                K, N, stride_row, ctx.stream());
+-        }
+-        return mmvf_wide_launch<nv_bfloat16>((const nv_bfloat16 *) src0->data, (const float *) src1->data,
+-            (float *) dst->data, K, N, stride_row, ctx.stream());
+-    }
+-
+-    if (K < 1024 || N < 32 || N > 512) {
+-        return false;
+-    }
+-
+-    int splits = mmvf_splitk_forced();
+-    if (splits < 0) {
+-        // N=256..260 and K=8192 is the dominant decode shape; four splits give
+-        // ~1000 workgroups.  Small-N shapes need more splits to fill 40 CUs.
+-        splits = N <= 128 ? 8 : 4;
+-        if (K <= 2048 && N > 256) {
+-            splits = 2;
+-        }
+-    }
+-    if (splits < 1 || splits > 16) {
++    const int64_t stride_row      = src0->nb[1] / ts;
++    const int64_t stride_col_y    = src1->nb[1] / sizeof(float);
++    const int64_t stride_col_dst  = dst->nb[1]  / sizeof(float);
++    // y is read with 128-bit loads and every column advances by stride_col_y
++    if (stride_col_y % 4 != 0) {
+         return false;
+     }
+ 
+     if (src0->type == GGML_TYPE_F32) {
+-        return mmvf_splitk_launch<float>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+-            K, N, stride_row, splits, ctx.pool(), ctx.stream());
++        return mmvf_splitk_dispatch<float>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
++            K, N, ncols, stride_row, stride_col_y, stride_col_dst, ctx.pool(), ctx.stream());
+     }
+-    return mmvf_splitk_launch<nv_bfloat16>((const nv_bfloat16 *) src0->data, (const float *) src1->data,
+-        (float *) dst->data, K, N, stride_row, splits, ctx.pool(), ctx.stream());
++    return mmvf_splitk_dispatch<nv_bfloat16>((const nv_bfloat16 *) src0->data, (const float *) src1->data,
++        (float *) dst->data, K, N, ncols, stride_row, stride_col_y, stride_col_dst, ctx.pool(), ctx.stream());
+ }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 4a63831..1796952 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -644,7 +644,31 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Draft-only vocabulary shortlist: the MTP head proposes from the leading
++    // rows of the (shared) target head and the target verifies with the full
++    // head, so this changes proposal traffic only, never the accepted
++    // distribution.  The logits keep the full vocabulary shape with -inf on the
++    // excluded rows, so the samplers and the backend sampling path are
++    // untouched.  LLAMA_QWEN4_MTP_SHORTLIST=<rows> overrides the default, 0 disables it.
++    {
++        static const int64_t n_shortlist = []() {
++            const char * env = std::getenv("LLAMA_QWEN4_MTP_SHORTLIST");
++            // 98304 rows is 40% of the vocabulary and covers ASCII, code and the common
++            // CJK range; the remainder is padded with -inf so only the draft sampler sees it
++            return env ? (int64_t) std::atoll(env) : (int64_t) 98304;
++        }();
++        if (n_shortlist > 0 && n_shortlist < model.output->ne[1]) {
++            ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_shortlist,
++                    model.output->nb[1], 0);
++            cur = build_lora_mm(w, cur);
++            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
++                    model.output->ne[1] - n_shortlist, cur->ne[1]);
++            pad = ggml_fill(ctx0, pad, -INFINITY);
++            cur = ggml_concat(ctx0, cur, pad, 0);
++        } else {
++            cur = build_lora_mm(model.output, cur);
++        }
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -735,7 +759,31 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Draft-only vocabulary shortlist: the MTP head proposes from the leading
++    // rows of the (shared) target head and the target verifies with the full
++    // head, so this changes proposal traffic only, never the accepted
++    // distribution.  The logits keep the full vocabulary shape with -inf on the
++    // excluded rows, so the samplers and the backend sampling path are
++    // untouched.  LLAMA_QWEN4_MTP_SHORTLIST=<rows> overrides the default, 0 disables it.
++    {
++        static const int64_t n_shortlist = []() {
++            const char * env = std::getenv("LLAMA_QWEN4_MTP_SHORTLIST");
++            // 98304 rows is 40% of the vocabulary and covers ASCII, code and the common
++            // CJK range; the remainder is padded with -inf so only the draft sampler sees it
++            return env ? (int64_t) std::atoll(env) : (int64_t) 98304;
++        }();
++        if (n_shortlist > 0 && n_shortlist < model.output->ne[1]) {
++            ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_shortlist,
++                    model.output->nb[1], 0);
++            cur = build_lora_mm(w, cur);
++            ggml_tensor * pad = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
++                    model.output->ne[1] - n_shortlist, cur->ne[1]);
++            pad = ggml_fill(ctx0, pad, -INFINITY);
++            cur = ggml_concat(ctx0, cur, pad, 0);
++        } else {
++            cur = build_lora_mm(model.output, cur);
++        }
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -1129,8 +1177,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &qsa_union) : nullptr;
+ 
+     const llama_rope_params rope_params = model.get_rope_params(cparams, il);
+-    const bool fused = qwen4_attn_proj_fused_enabled(hparams, cparams, rope_params, cur,
+-            model.dev_layer(il));
++    // the fused projection only decodes Q4_K/Q6_K weights; an all-Q8_0 sidecar (the
++    // MTP draft block) must keep the plain mul_mat path or the scheduler has no
++    // backend for the op
++    const auto fused_weight = [](const ggml_tensor * w) {
++        return w && (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K);
++    };
++    const bool fused = fused_weight(model.layers[il].wq) && fused_weight(model.layers[il].wk) &&
++        fused_weight(model.layers[il].wv) &&
++        qwen4_attn_proj_fused_enabled(hparams, cparams, rope_params, cur, model.dev_layer(il));
+ 
+     ggml_tensor * Qcur  = nullptr;
+     ggml_tensor * gate  = nullptr;

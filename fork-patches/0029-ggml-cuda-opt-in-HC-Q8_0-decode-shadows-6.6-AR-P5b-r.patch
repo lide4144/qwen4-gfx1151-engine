@@ -1,0 +1,1033 @@
+From c5b18d55895808241bfe1ccaf17a73f12d3742d6 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Mon, 7 Dec 2026 22:26:44 -0800
+Subject: [PATCH 29/42] ggml-cuda: opt-in HC Q8_0 decode shadows (+6.6% AR),
+ P5b residual re-land (parity), HC-down 16-bit-out path fix
+
+---
+ ggml/src/ggml-cpu/ops.cpp              |  17 +-
+ ggml/src/ggml-cuda/dsv4-hc.cu          | 212 ++++++++++++++++++-------
+ ggml/src/ggml-cuda/fusion.cu           |  95 +++++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu        | 135 +++++++++++++++-
+ ggml/src/ggml-cuda/qwen4-attn-proj.cu  |  31 ++++
+ ggml/src/ggml-cuda/qwen4-attn-proj.cuh |   3 +
+ ggml/src/ggml.c                        |   6 +-
+ src/llama-model.cpp                    |  41 +++++
+ src/models/qwen4exp.cpp                |  74 ++++++++-
+ 9 files changed, 525 insertions(+), 89 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 17cf437..9cf388d 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11783,9 +11783,10 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+     const ggml_tensor * comb     = dst->src[3];
+ 
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
++    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+     GGML_ASSERT(post->type == GGML_TYPE_F32);
+-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == residual->type);
++    GGML_ASSERT(comb == nullptr || residual->type == GGML_TYPE_F32);
+ 
+     const int64_t n_embd   = x->ne[0];
+     const int64_t n_tokens = x->ne[1];
+@@ -11842,10 +11843,18 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+                 sum += rv * cv;
+             }
+         } else {
+-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
++            if (residual->type == GGML_TYPE_BF16) {
++                sum += GGML_BF16_TO_FP32(*(const ggml_bf16_t *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2));
++            } else {
++                sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
++            }
+         }
+ 
+-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
++        if (dst->type == GGML_TYPE_BF16) {
++            *(ggml_bf16_t *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = GGML_FP32_TO_BF16(sum);
++        } else {
++            *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
++        }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 7e948e0..5c20d15 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -187,9 +187,9 @@ static __global__ void dsv4_hc_pre_gated_hip_f32(
+     dst[token * n_embd + i] = scale * sum;
+ }
+ 
+-template <bool gated>
++template <bool gated, bool res_bf16>
+ static __global__ void dsv4_hc_post_identity_hip_f32(
+-        const float * x, const float * residual, const float * post, float * dst,
++        const float * x, const void * residual, const float * post, void * dst,
+         int64_t n_embd, int64_t post_stride, float gate_scale_in, float gate_scale_out) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     const int64_t token = blockIdx.y;
+@@ -211,7 +211,18 @@ static __global__ void dsv4_hc_post_identity_hip_f32(
+ #pragma unroll
+     for (int h = 0; h < DSV4_HC; ++h) {
+         const int64_t j = offset + h * n_embd;
+-        dst[j] = value * weights[h] + residual[j];
++        float rv;
++        if constexpr (res_bf16) {
++            rv = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(residual)[j]);
++        } else {
++            rv = reinterpret_cast<const float *>(residual)[j];
++        }
++        const float o = value * weights[h] + rv;
++        if constexpr (res_bf16) {
++            reinterpret_cast<nv_bfloat16 *>(dst)[j] = ggml_cuda_cast<nv_bfloat16>(o);
++        } else {
++            reinterpret_cast<float *>(dst)[j] = o;
++        }
+     }
+ }
+ 
+@@ -281,10 +292,11 @@ static __global__ void qwen4_hc_pre_gated_bf16(
+ 
+ // One block handles one token and stream. This keeps the original
+ // 512-lane reduction tree and allows all four streams to reduce independently.
++template <bool bf16_streams>
+ static __global__ void qwen4_hc_post_stream_norm_f32(
+-        const float4 * __restrict__ x, const float4 * __restrict__ residual,
+-        const float * __restrict__ post, const float4 * __restrict__ gamma,
+-        float4 * __restrict__ dst_res, float4 * __restrict__ dst_norm,
++        const float4 * __restrict__ x, const void * __restrict__ residual,
++        const float * __restrict__ post, const float * __restrict__ gamma,
++        void * __restrict__ dst_res, float4 * __restrict__ dst_norm,
+         qwen4_hc_bf16x4 * __restrict__ dst_bf16,
+         int64_t post_stride, float eps, float gate_scale_in, float gate_scale_out) {
+     constexpr int width = 2048 / 4;
+@@ -299,12 +311,26 @@ static __global__ void qwen4_hc_post_stream_norm_f32(
+         gate = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * post[token * post_stride + h]))));
+     }
+     const float4 v = x[token * width + i];
+-    const float4 r = residual[offset];
+-    const float4 g = gamma[h * width + i];
++    float4 r;
++    if constexpr (bf16_streams) {
++        const qwen4_hc_bf16x4 rp = reinterpret_cast<const qwen4_hc_bf16x4 *>(residual)[offset];
++        r = { ggml_cuda_cast<float>(rp.lane[0]), ggml_cuda_cast<float>(rp.lane[1]),
++              ggml_cuda_cast<float>(rp.lane[2]), ggml_cuda_cast<float>(rp.lane[3]) };
++    } else {
++        r = reinterpret_cast<const float4 *>(residual)[offset];
++    }
++    const float4 g = reinterpret_cast<const float4 *>(gamma)[h * width + i];
+     __syncthreads();
+     const float w = gate;
+     const float4 s = {v.x * w + r.x, v.y * w + r.y, v.z * w + r.z, v.w * w + r.w};
+-    dst_res[offset] = s;
++    if constexpr (bf16_streams) {
++        reinterpret_cast<qwen4_hc_bf16x4 *>(dst_res)[offset] = {{
++            ggml_cuda_cast<nv_bfloat16>(s.x), ggml_cuda_cast<nv_bfloat16>(s.y),
++            ggml_cuda_cast<nv_bfloat16>(s.z), ggml_cuda_cast<nv_bfloat16>(s.w),
++        }};
++    } else {
++        reinterpret_cast<float4 *>(dst_res)[offset] = s;
++    }
+     const float sum = s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+     const float total = block_reduce<block_reduce_method::SUM, width>(sum, partials);
+     const float inv = rsqrtf(total / 2048.0f + eps);
+@@ -322,11 +348,11 @@ static __global__ void qwen4_hc_post_stream_norm_f32(
+ // one float4 of a stream per thread. Both the combined residual (S) and the normalized output are
+ // written, so the 4 residual streams are read and written only once. The reduction reproduces
+ // rms_norm_f32<512, 1, true> exactly (same per-thread partial, same block_reduce, same rsqrtf).
+-template <bool gated, bool norm_bf16>
++template <bool gated, bool norm_bf16, bool res_bf16>
+ static __global__ void dsv4_hc_post_norm_fused_f32(
+-        const float * __restrict__ x, const float * __restrict__ residual,
++        const float * __restrict__ x, const void * __restrict__ residual,
+         const float * __restrict__ post, const float * __restrict__ gamma,
+-        float * __restrict__ dst_res, void * __restrict__ dst_norm_void,
++        void * __restrict__ dst_res, void * __restrict__ dst_norm_void,
+         int n_embd, int64_t post_stride, float eps, float gate_scale_in, float gate_scale_out) {
+     const int64_t n_embd4 = n_embd / 4;
+     const int64_t token   = blockIdx.x;
+@@ -351,12 +377,26 @@ static __global__ void dsv4_hc_post_norm_fused_f32(
+             if constexpr (gated) {
+                 w = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * w))));
+             }
+-            const float4 r = reinterpret_cast<const float4 *>(residual)[base + h * n_embd4];
++            float4 r;
++            if constexpr (res_bf16) {
++                const qwen4_hc_bf16x4 rp = reinterpret_cast<const qwen4_hc_bf16x4 *>(residual)[base + h * n_embd4];
++                r = { ggml_cuda_cast<float>(rp.lane[0]), ggml_cuda_cast<float>(rp.lane[1]),
++                      ggml_cuda_cast<float>(rp.lane[2]), ggml_cuda_cast<float>(rp.lane[3]) };
++            } else {
++                r = reinterpret_cast<const float4 *>(residual)[base + h * n_embd4];
++            }
+             v.x = xv.x * w + r.x;
+             v.y = xv.y * w + r.y;
+             v.z = xv.z * w + r.z;
+             v.w = xv.w * w + r.w;
+-            reinterpret_cast<float4 *>(dst_res)[base + h * n_embd4] = v;
++            if constexpr (res_bf16) {
++                reinterpret_cast<qwen4_hc_bf16x4 *>(dst_res)[base + h * n_embd4] = {{
++                    ggml_cuda_cast<nv_bfloat16>(v.x), ggml_cuda_cast<nv_bfloat16>(v.y),
++                    ggml_cuda_cast<nv_bfloat16>(v.z), ggml_cuda_cast<nv_bfloat16>(v.w),
++                }};
++            } else {
++                reinterpret_cast<float4 *>(dst_res)[base + h * n_embd4] = v;
++            }
+             sums[h] = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+         } else {
+             sums[h] = 0.0f;
+@@ -377,7 +417,7 @@ static __global__ void dsv4_hc_post_norm_fused_f32(
+ #pragma unroll
+     for (int h = 0; h < DSV4_HC; ++h) {
+         const float  scale = rsqrtf(sums[h] / n_embd + eps);
+-        const float4 g     = reinterpret_cast<const float4 *>(gamma)[h * n_embd4 + i];
++        const float4 g = reinterpret_cast<const float4 *>(gamma)[h * n_embd4 + i];
+         float4 o;
+         o.x = scale * s[h].x * g.x;
+         o.y = scale * s[h].y * g.y;
+@@ -397,13 +437,13 @@ static __global__ void dsv4_hc_post_norm_fused_f32(
+ #endif
+ 
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+-template <bool has_comb, bool gated>
++template <bool has_comb, bool gated, bool res_bf16>
+ static __global__ void dsv4_hc_post_f32(
+         const float * x,
+-        const float * residual,
++        const void * residual,
+         const float * post,
+         const float * comb,
+-        float * dst,
++        void * dst,
+         int64_t n_embd,
+         int64_t hc,
+         int64_t n_tokens,
+@@ -444,13 +484,22 @@ static __global__ void dsv4_hc_post_f32(
+     float sum = x[i0*sx0 + it*sx1] * p;
+     if constexpr (has_comb) {
+         for (int64_t isrc = 0; isrc < hc; ++isrc) {
+-            sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
++            sum += reinterpret_cast<const float *>(residual)[i0*sr0 + isrc*sr1 + it*sr2] *
++                comb[idst*sc0 + isrc*sc1 + it*sc2];
+         }
+     } else {
+-        sum += residual[i0*sr0 + idst*sr1 + it*sr2];
++        if constexpr (res_bf16) {
++            sum += ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(residual)[i0*sr0 + idst*sr1 + it*sr2]);
++        } else {
++            sum += reinterpret_cast<const float *>(residual)[i0*sr0 + idst*sr1 + it*sr2];
++        }
+     }
+ 
+-    dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
++    if constexpr (res_bf16) {
++        reinterpret_cast<nv_bfloat16 *>(dst)[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<nv_bfloat16>(sum);
++    } else {
++        reinterpret_cast<float *>(dst)[i0*sd0 + idst*sd1 + it*sd2] = sum;
++    }
+ }
+ 
+ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -574,10 +623,12 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+ 
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
++    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+     GGML_ASSERT(post->type == GGML_TYPE_F32);
+     GGML_ASSERT(comb == nullptr || comb->type == GGML_TYPE_F32);
+-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == residual->type);
++    const bool res_bf16 = residual->type == GGML_TYPE_BF16;
++    GGML_ASSERT(!res_bf16 || comb == nullptr);
+ 
+     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
+     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
+@@ -598,9 +649,12 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst)) {
+         const dim3 grid_dims((n_embd + block_size - 1) / block_size, n_tokens, 1);
+         const ggml_cuda_kernel_launch_params launch_params(grid_dims, dim3(block_size), 0, ctx.stream());
+-        auto kernel = gated ? dsv4_hc_post_identity_hip_f32<true> : dsv4_hc_post_identity_hip_f32<false>;
+-        ggml_cuda_kernel_launch(kernel, launch_params, (const float *) x->data, (const float *) residual->data,
+-                (const float *) post->data, (float *) dst->data, n_embd, nbp1 / sizeof(float), gate_in, gate_out);
++        auto kernel = res_bf16 ? (gated ? dsv4_hc_post_identity_hip_f32<true,  true>
++                                        : dsv4_hc_post_identity_hip_f32<false, true>)
++                               : (gated ? dsv4_hc_post_identity_hip_f32<true,  false>
++                                        : dsv4_hc_post_identity_hip_f32<false, false>);
++        ggml_cuda_kernel_launch(kernel, launch_params, (const float *) x->data, (const void *) residual->data,
++                (const float *) post->data, (void *) dst->data, n_embd, nbp1 / sizeof(float), gate_in, gate_out);
+         return;
+     }
+ #endif
+@@ -609,17 +663,21 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+ 
+-    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
+-                       : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>);
++    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true,  false> : dsv4_hc_post_f32<true,  false, false>)
++                       : (gated ? dsv4_hc_post_f32<false, true,  false> : dsv4_hc_post_f32<false, false, false>);
++    if (!comb && res_bf16) {
++        kernel = gated ? dsv4_hc_post_f32<false, true,  true> : dsv4_hc_post_f32<false, false, true>;
++    }
++    const size_t tes = res_bf16 ? sizeof(nv_bfloat16) : sizeof(float);
+     ggml_cuda_kernel_launch(kernel, launch_params,
+-            (const float *) x->data, (const float *) residual->data,
+-            (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
++            (const float *) x->data, (const void *) residual->data,
++            (const float *) post->data, comb ? (const float *) comb->data : nullptr, (void *) dst->data,
+             n_embd, hc, n_tokens,
+             nbx0 / sizeof(float), nbx1 / sizeof(float),
+-            nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
++            nbr0 / tes, nbr1 / tes, nbr2 / tes,
+             nbp0 / sizeof(float), nbp1 / sizeof(float),
+             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
+-            nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
++            nbd0 / tes, nbd1 / tes, nbd2 / tes,
+             gate_in, gate_out);
+ }
+ 
+@@ -925,9 +983,13 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+     const float gate_in  = gate_scale_in ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+     const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+ 
+-    GGML_ASSERT(x->type == GGML_TYPE_F32 && residual->type == GGML_TYPE_F32);
+-    GGML_ASSERT(post->type == GGML_TYPE_F32 && gamma->type == GGML_TYPE_F32);
+-    GGML_ASSERT(post_dst->type == GGML_TYPE_F32);
++    const bool res_bf16 = residual->type == GGML_TYPE_BF16;
++    GGML_ASSERT(x->type == GGML_TYPE_F32 &&
++            (residual->type == GGML_TYPE_F32 || res_bf16));
++    GGML_ASSERT(post->type == GGML_TYPE_F32);
++    // the fused kernels read the f32 gamma; the graph's bf16 gamma cast is elided
++    GGML_ASSERT(gamma->type == GGML_TYPE_F32);
++    GGML_ASSERT(post_dst->type == residual->type);
+     GGML_ASSERT(norm_dst->type == GGML_TYPE_F32 || norm_dst->type == GGML_TYPE_BF16);
+     const bool norm_bf16 = norm_dst->type == GGML_TYPE_BF16;
+ 
+@@ -942,21 +1004,51 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+         ggml_cuda_pool_alloc<nv_bfloat16> activation(ctx.pool(),
+                 norm_bf16 ? (size_t) 1 : (size_t) ggml_nelements(norm_dst));
+         nv_bfloat16 * activation_data = norm_bf16 ? (nv_bfloat16 *) norm_dst->data : activation.get();
+-        ggml_cuda_kernel_launch(qwen4_hc_post_stream_norm_f32, launch_params,
+-                (const float4 *) x->data, (const float4 *) residual->data, (const float *) post->data,
+-                (const float4 *) gamma->data, (float4 *) post_dst->data,
+-                norm_bf16 ? nullptr : (float4 *) norm_dst->data,
+-                (qwen4_hc_bf16x4 *) activation_data, post_stride, eps, gate_in, gate_out);
++        if (res_bf16) {
++            ggml_cuda_kernel_launch(qwen4_hc_post_stream_norm_f32<true>, launch_params,
++                    (const float4 *) x->data, (const void *) residual->data, (const float *) post->data,
++                    (const float *) gamma->data, (void *) post_dst->data,
++                    norm_bf16 ? nullptr : (float4 *) norm_dst->data,
++                    (qwen4_hc_bf16x4 *) activation_data, post_stride, eps, gate_in, gate_out);
++        } else {
++            ggml_cuda_kernel_launch(qwen4_hc_post_stream_norm_f32<false>, launch_params,
++                    (const float4 *) x->data, (const void *) residual->data, (const float *) post->data,
++                    (const float *) gamma->data, (void *) post_dst->data,
++                    norm_bf16 ? nullptr : (float4 *) norm_dst->data,
++                    (qwen4_hc_bf16x4 *) activation_data, post_stride, eps, gate_in, gate_out);
++        }
+ 
+         // The narrow-N HC down projection is a shape where hipBLASLt beats the rocBLAS
+-        // default on gfx1151, and its f32 output removes the bf16 -> f32 convert. Any
+-        // failure falls back to the rocBLAS path below.
++        // default on gfx1151, but its f32-output kernels are 1.1-1.7x slower than the
++        // 16-bit-output ones, which ate the whole P5b residual-stream gain. Take the
++        // 16-bit output plus a bf16 -> f32 convert instead (the convert is ~0.03 ms against
++        // the ~0.3 ms GEMM). LLAMA_HIP_QWEN4_HC_DOWN_F16OUT=0 restores the f32-output call;
++        // any failure falls back to the rocBLAS path below.
+         static const bool down_lt = dsv4_hc_env_enabled("LLAMA_HIP_QWEN4_HC_DOWN_LT");
++        static const bool down_f16out = dsv4_hc_env_enabled("LLAMA_HIP_QWEN4_HC_DOWN_F16OUT");
+         const ggml_tensor * down_w = down->src[0];
+-        if (down_lt && down_w->type == GGML_TYPE_BF16 && down->type == GGML_TYPE_F32 &&
+-                ggml_cuda_qwen4_dense_lt_gemm(ctx.device, down_w->data, activation_data, down->data,
+-                    down->ne[0], down_w->ne[0], down->ne[1], /*out_f32 =*/ true, ctx.stream())) {
+-            return;
++        static const bool down_dbg = dsv4_hc_env_enabled("LLAMA_HIP_QWEN4_HC_DOWN_DEBUG");
++        if (down_dbg) {
++            static bool once = false;
++            if (!once) {
++                once = true;
++                GGML_LOG_INFO("%s: fused post+down: hipBLASLt 16-bit-out path, P=%lld N=%lld K=%lld\n",
++                        __func__, (long long) down->ne[1], (long long) down->ne[0], (long long) down_w->ne[0]);
++            }
++        }
++        if (down_lt && down_w->type == GGML_TYPE_BF16 && down->type == GGML_TYPE_F32) {
++            if (down_f16out) {
++                ggml_cuda_pool_alloc<nv_bfloat16> result(ctx.pool(), ggml_nelements(down));
++                if (ggml_cuda_qwen4_dense_lt_gemm(ctx.device, down_w->data, activation_data, result.get(),
++                            down->ne[0], down_w->ne[0], down->ne[1], /*out_f32 =*/ false, ctx.stream())) {
++                    ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(result.get(), (float *) down->data,
++                            ggml_nelements(down), ctx.stream());
++                    return;
++                }
++            } else if (ggml_cuda_qwen4_dense_lt_gemm(ctx.device, down_w->data, activation_data, down->data,
++                        down->ne[0], down_w->ne[0], down->ne[1], /*out_f32 =*/ true, ctx.stream())) {
++                return;
++            }
+         }
+ 
+         ggml_cuda_pool_alloc<nv_bfloat16> result(ctx.pool(), ggml_nelements(down));
+@@ -968,19 +1060,29 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
+     const dim3 block_dims(512, 1, 1);
+     const dim3 grid_dims(n_tokens, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 32 * sizeof(float), ctx.stream());
+-    if (norm_bf16) {
+-        auto kernel = gated ? dsv4_hc_post_norm_fused_f32<true, true> : dsv4_hc_post_norm_fused_f32<false, true>;
++    auto launch_fused = [&](auto kernel) {
+         ggml_cuda_kernel_launch(kernel, launch_params,
+-                (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+-                (const float *) gamma->data, (float *) post_dst->data, (nv_bfloat16 *) norm_dst->data,
++                (const float *) x->data, (const void *) residual->data, (const float *) post->data,
++                (const float *) gamma->data, (void *) post_dst->data, (void *) norm_dst->data,
+                 (int) n_embd, post_stride, eps, gate_in, gate_out);
++    };
++    if (res_bf16) {
++        if (norm_bf16) {
++            launch_fused(gated ? dsv4_hc_post_norm_fused_f32<true, true, true>
++                               : dsv4_hc_post_norm_fused_f32<false, true, true>);
++        } else {
++            launch_fused(gated ? dsv4_hc_post_norm_fused_f32<true, false, true>
++                               : dsv4_hc_post_norm_fused_f32<false, false, true>);
++        }
+         return;
+     }
+-    auto kernel = gated ? dsv4_hc_post_norm_fused_f32<true, false> : dsv4_hc_post_norm_fused_f32<false, false>;
+-    ggml_cuda_kernel_launch(kernel, launch_params,
+-            (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+-            (const float *) gamma->data, (float *) post_dst->data, (float *) norm_dst->data,
+-            (int) n_embd, post_stride, eps, gate_in, gate_out);
++    if (norm_bf16) {
++        launch_fused(gated ? dsv4_hc_post_norm_fused_f32<true, true, false>
++                           : dsv4_hc_post_norm_fused_f32<false, true, false>);
++        return;
++    }
++    launch_fused(gated ? dsv4_hc_post_norm_fused_f32<true, false, false>
++                       : dsv4_hc_post_norm_fused_f32<false, false, false>);
+ #else
+     GGML_UNUSED_VARS(ctx, post_dst, norm_dst, gamma, eps, gate_scale_in, gate_scale_out, down);
+ #endif
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 270e5cc..186a611 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1056,11 +1056,11 @@ static bool ggml_cuda_match_hc_post_gate_head(const ggml_cgraph * cgraph, int i)
+ 
+ // identity combine + the grouped RMSNorm * gamma of the next mixer, all in one kernel: S = x*w_h + residual_h,
+ // then xn = rms_norm(S)*gamma. The general (non fusionable) path stays untouched.
+-static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i) {
++static bool ggml_cuda_match_hc_post_norm_head_at(const ggml_cgraph * cgraph, int i, int mul_off) {
+     if (!ggml_cuda_hc_post_norm_fused_enabled()) {
+         return false;
+     }
+-    if (i + 4 >= cgraph->n_nodes) {
++    if (i + 4 + mul_off >= cgraph->n_nodes) {
+         return false;
+     }
+     if (cgraph->nodes[i + 2]->op != GGML_OP_DSV4_HC_POST) {
+@@ -1069,7 +1069,7 @@ static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i)
+     const ggml_tensor * scale = cgraph->nodes[i + 1];
+     const ggml_tensor * post  = cgraph->nodes[i + 2];
+     const ggml_tensor * norm  = cgraph->nodes[i + 3];
+-    const ggml_tensor * mul   = cgraph->nodes[i + 4];
++    const ggml_tensor * mul   = cgraph->nodes[i + 4 + mul_off];
+     if (norm->op != GGML_OP_RMS_NORM || norm->src[0] != post ||
+         mul->op != GGML_OP_MUL || mul->src[0] != norm) {
+         return false;
+@@ -1088,9 +1088,14 @@ static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i)
+     if (n_embd % 4 != 0 || n_embd / 4 > 512 || n_tokens == 0 || n_tokens > 65535) {
+         return false;
+     }
+-    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+-        gamma->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 ||
+-        mul->type != GGML_TYPE_F32) {
++    // P5b: the residual, gamma, normalized and gated streams can all be bf16
++    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const ggml_type stream_t = residual->type;
++    if ((stream_t != GGML_TYPE_F32 && stream_t != GGML_TYPE_BF16) ||
++        gamma->type != stream_t || post->type != stream_t ||
++        norm->type != stream_t || mul->type != stream_t) {
+         return false;
+     }
+     if (residual->ne[0] != n_embd || residual->ne[1] != 4 || residual->ne[2] != n_tokens ||
+@@ -1116,6 +1121,36 @@ static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i)
+     return true;
+ }
+ 
++static bool ggml_cuda_match_hc_post_norm_head(const ggml_cgraph * cgraph, int i) {
++    return ggml_cuda_match_hc_post_norm_head_at(cgraph, i, 0);
++}
++
++// P5b: the residual streams are bf16, so the gamma multiply needs a bf16 gamma. The graph
++// casts the f32 gamma right before the MUL; the cast is elided and the fused kernel reads
++// the f32 source directly (same values, no extra rounding).
++static bool ggml_cuda_match_hc_post_norm_gamma(const ggml_cgraph * cgraph, int i) {
++    if (!ggml_cuda_match_hc_post_norm_head_at(cgraph, i, 1)) {
++        return false;
++    }
++    const ggml_tensor * post  = cgraph->nodes[i + 2];
++    const ggml_tensor * gcast = cgraph->nodes[i + 4];
++    const ggml_tensor * mul   = cgraph->nodes[i + 5];
++    if (gcast->op != GGML_OP_CPY || gcast->type != GGML_TYPE_BF16 ||
++        !gcast->src[0] || gcast->src[0]->type != GGML_TYPE_F32 ||
++        mul->src[1] != gcast || post->src[1]->type != GGML_TYPE_BF16) {
++        return false;
++    }
++
++    const int           nodes_idx[6] = { i, i + 1, i + 2, i + 3, i + 4, i + 5 };
++    static const ggml_op ops[6]      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST,
++                                         GGML_OP_RMS_NORM, GGML_OP_CPY, GGML_OP_MUL };
++    // The gamma CPY is elided (the fused kernel reads its f32 source), so it has no
++    // external consumers; list it as an output to exempt it from the use-count check,
++    // which would otherwise count the CPY's self-reference in src[1] as a second use.
++    const int           outs[3]      = { i + 2, i + 5, i + 4 };
++    return ggml_can_fuse_subgraph_ext(cgraph, nodes_idx, 6, ops, outs, 3);
++}
++
+ // identity combine + grouped RMSNorm * gamma, with the normalized stream kept in f32
+ static bool ggml_cuda_match_hc_post_norm(const ggml_cgraph * cgraph, int i) {
+     if (!ggml_cuda_match_hc_post_norm_head(cgraph, i)) {
+@@ -2250,6 +2285,9 @@ static bool ggml_cuda_qwen4_hc_bf16_projection(
+ 
+     const ggml_tensor * weight = mm->src[0];
+     const ggml_tensor * input = mm->src[1];
++    // NOTE: keep this f32-only. Accepting the bf16 stream selects the hipBLASLt
++    // down projection with an f32 output, which measured ~4% slower end-to-end
++    // than the separate rocBLAS GEMM on gfx1151 (P1a: Lt f32 output is slow).
+     return weight->type == GGML_TYPE_BF16 && input->type == GGML_TYPE_F32 &&
+         ggml_is_matrix(weight) && ggml_is_matrix(input) &&
+         ggml_is_contiguous(weight) && ggml_is_contiguous(input) &&
+@@ -2268,7 +2306,8 @@ static bool ggml_cuda_match_hc_post_norm_cast(const ggml_cgraph * cgraph, int i)
+     }
+     const ggml_tensor * mul  = cgraph->nodes[i + 4];
+     const ggml_tensor * cast = cgraph->nodes[i + 5];
+-    if (cast->op != GGML_OP_CPY || cast->src[0] != mul || cast->type != GGML_TYPE_BF16) {
++    if (cast->op != GGML_OP_CPY || cast->src[0] != mul || cast->type != GGML_TYPE_BF16 ||
++        cgraph->nodes[i + 2]->src[1]->type != GGML_TYPE_F32) {
+         return false;
+     }
+     const int           nodes_idx[6] = { i, i + 1, i + 2, i + 3, i + 4, i + 5 };
+@@ -2325,21 +2364,22 @@ static bool ggml_cuda_match_qwen4_hc_silu(const ggml_cgraph * graph, int i, int
+            ggml_cuda_check_fusion_memory_ranges(graph, i, 4, &out, 1);
+ }
+ 
+-static bool ggml_cuda_match_qwen4_hc_norm_projection(const ggml_cgraph * cgraph, int i, int device) {
++static bool ggml_cuda_match_qwen4_hc_norm_projection(const ggml_cgraph * cgraph, int i, int device, int off = 0) {
+     static const bool enabled = []() {
+         const char * env = getenv("LLAMA_HIP_QWEN4_HC_POST_BF16");
+         return !(env && env[0] == '0');
+     }();
+-    if (!enabled || i + 7 >= cgraph->n_nodes) {
++    if (!enabled || i + 7 + off >= cgraph->n_nodes) {
+         return false;
+     }
+     const ggml_tensor * post = cgraph->nodes[i + 2];
+-    const ggml_tensor * flat = cgraph->nodes[i + 5];
++    const ggml_tensor * flat = cgraph->nodes[i + 5 + off];
+     // The gated mix views the flattened normalization in its original
+     // stream shape. Its metadata node can precede the down projection.
+-    const ggml_tensor * streams = cgraph->nodes[i + 6];
+-    const ggml_tensor * down = cgraph->nodes[i + 7];
+-    return post->src[0]->ne[0] == 2048 && flat->op == GGML_OP_RESHAPE && flat->src[0] == cgraph->nodes[i + 4] &&
++    const ggml_tensor * streams = cgraph->nodes[i + 6 + off];
++    const ggml_tensor * down = cgraph->nodes[i + 7 + off];
++    return post->src[0]->ne[0] == 2048 && flat->op == GGML_OP_RESHAPE &&
++        flat->src[0] == cgraph->nodes[i + 4 + off] &&
+         streams->op == GGML_OP_RESHAPE && streams->src[0] == flat &&
+         down->op == GGML_OP_MUL_MAT && down->src[1] == flat &&
+         ggml_cuda_qwen4_hc_bf16_projection(down, device, 8192, 260);
+@@ -2373,9 +2413,13 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
+     if (n_embd % 4 != 0 || n_embd / 4 > 512 || n_tokens == 0 || n_tokens > 65535) {
+         return 0;
+     }
+-    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+-        gamma->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 ||
+-        mul->type != GGML_TYPE_F32) {
++    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const ggml_type stream_t = residual->type;
++    if ((stream_t != GGML_TYPE_F32 && stream_t != GGML_TYPE_BF16) ||
++        gamma->type != stream_t || post->type != stream_t ||
++        norm->type != stream_t || mul->type != stream_t) {
+         return 0;
+     }
+     if (residual->ne[0] != n_embd || residual->ne[1] != 4 || residual->ne[2] != n_tokens ||
+@@ -3072,6 +3116,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+             return 5;
+         }
+     }
++    if (ggml_cuda_match_hc_post_norm_gamma(cgraph, i)) {
++        const int out_nodes[] = { i + 2, i + 5 };
++        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, out_nodes, 2)) {
++            const ggml_tensor * norm  = cgraph->nodes[i + 3];
++            const ggml_tensor * gamma = cgraph->nodes[i + 4]->src[0];
++            float eps = 0.0f;
++            memcpy(&eps, norm->op_params, sizeof(float));
++            if (ggml_cuda_match_qwen4_hc_norm_projection(cgraph, i, cuda_ctx->device, 1)) {
++                ggml_cuda_op_dsv4_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 5],
++                        gamma, eps, nullptr, cgraph->nodes[i + 1], cgraph->nodes[i + 8]);
++                return 8;
++            }
++            ggml_cuda_op_dsv4_hc_post_norm(*cuda_ctx, cgraph->nodes[i + 2], cgraph->nodes[i + 5],
++                    gamma, eps, nullptr, cgraph->nodes[i + 1]);
++            return 5;
++        }
++    }
+     if (ggml_cuda_match_hc_post_norm(cgraph, i)) {
+         const int out_nodes[] = { i + 2, i + 4 };
+         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 2)) {
+@@ -3151,6 +3212,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+ #if defined(GGML_USE_HIP)
+         if (ggml_cuda_match_hc_post_norm_cast(cgraph, i)) {
+             add_alloc_deps(i, i + 5);
++        } else if (ggml_cuda_match_hc_post_norm_gamma(cgraph, i)) {
++            add_alloc_deps(i, i + 5);
+         } else if (ggml_cuda_match_hc_post_norm(cgraph, i)) {
+             add_alloc_deps(i, i + 4);
+         } else if (ggml_cuda_match_hc_post_gate(cgraph, i)) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5cacbb9..5c1c979 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1480,6 +1480,94 @@ static bool ggml_cuda_qwen4_dense_shadow_gemm(ggml_backend_cuda_context & ctx, c
+ 
+ // P5: with the HC normalized streams in bf16 the HC down projection is a bf16 x bf16 MUL_MAT.
+ // Route it through the same cached hipBLASLt path (f32 output) that the fused post+norm used.
++// Qwen4 hyper-connection decode projections (LLAMA_HIP_QWEN4_HC_Q8). The GGUF keeps
++// hc_*_up / hc_*_down_inject / output_hc_* as unquantized bf16: 162 tensors, 685 MiB, which is
++// about a quarter of the per-token decode weight traffic. A Q8_0 shadow halves that read.
++// The shadow is a standalone cudaMalloc allocation on purpose: side buffers allocated through
++// the weight buffer type once overlapped the model arena and faulted.
++static std::unordered_map<const void *, void *> & ggml_backend_cuda_qwen4_hc_q8_shadows() {
++    static std::unordered_map<const void *, void *> shadows;
++    return shadows;
++}
++
++static bool ggml_backend_cuda_qwen4_hc_q8_wanted(const ggml_tensor * w) {
++    if (!w || !w->data || w->view_src || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) {
++        return false;
++    }
++    if (w->type != GGML_TYPE_BF16 || w->ne[2] != 1 || w->ne[3] != 1 || (w->ne[0] % 32) != 0 ||
++            !ggml_is_contiguous(w) || !w->name) {
++        return false;
++    }
++    // only the two projection shapes carry the traffic; the hc_*_norm weights are vectors
++    if (w->ne[0] != 8192 && w->ne[0] != 256) {
++        return false;
++    }
++    const std::string n(w->name);
++    return n.find(".hc_") != std::string::npos || n.rfind("output_hc_", 0) == 0;
++}
++
++static size_t ggml_backend_cuda_qwen4_hc_q8_prepare(const ggml_tensor * w) {
++    if (!ggml_backend_cuda_qwen4_hc_q8_wanted(w)) {
++        return 0;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    if (!ggml_cuda_qwen4_dense_lt_device(ctx->device)) {
++        return 0;
++    }
++    auto & shadows = ggml_backend_cuda_qwen4_hc_q8_shadows();
++    if (shadows.count(w->data)) {
++        return 0;
++    }
++    const size_t bytes = ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) * w->ne[1];
++    ggml_cuda_set_device(ctx->device);
++    void * data = nullptr;
++    if (cudaMalloc(&data, bytes) != cudaSuccess) {
++        GGML_LOG_WARN("%s: %s: Q8_0 shadow allocation failed\n", __func__, w->name);
++        return 0;
++    }
++    const auto stream = cudaStreamPerThread;
++    ggml_cuda_qwen4_pack_q8_0_bf16(w->data, data, ggml_nelements(w), stream);
++    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
++        GGML_LOG_WARN("%s: %s: Q8_0 shadow conversion failed\n", __func__, w->name);
++        (void) cudaFree(data);
++        return 0;
++    }
++    shadows.emplace(w->data, data);
++    return bytes;
++}
++
++// decode-only: the prefill GEMMs keep the bf16 weights (the fused HC-up WMMA kernel and the
++// hipBLASLt HC-down path are both faster than MMQ at prefill sizes).
++static bool ggml_cuda_qwen4_hc_q8_substitute(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * out) {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_Q8");
++        return env && env[0] == '1';
++    }();
++    if (!enabled || !src0 || src0->type != GGML_TYPE_BF16 || !out) {
++        return false;
++    }
++    static const int64_t max_batch = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_Q8_BATCH");
++        return env ? (int64_t) atoll(env) : (int64_t) 16;
++    }();
++    if (src1->ne[1] > max_batch) {
++        return false;
++    }
++    const auto & shadows = ggml_backend_cuda_qwen4_hc_q8_shadows();
++    const auto it = shadows.find(src0->data);
++    if (it == shadows.end()) {
++        return false;
++    }
++    *out = *src0;
++    out->type  = GGML_TYPE_Q8_0;
++    out->data  = it->second;
++    out->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
++    out->nb[1] = ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]);
++    out->nb[2] = out->nb[1]*src0->ne[1];
++    out->nb[3] = out->nb[2]*src0->ne[2];
++    return true;
++}
++
+ static bool ggml_cuda_qwen4_hc_down_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+         const ggml_tensor * src1, ggml_tensor * dst) {
+ #ifdef GGML_USE_HIP
+@@ -1502,8 +1590,35 @@ static bool ggml_cuda_qwen4_hc_down_gemm(ggml_backend_cuda_context & ctx, const
+     if (std::string(src0->name).find(".hc_") == std::string::npos) {
+         return false;
+     }
+-    return ggml_cuda_qwen4_dense_lt_gemm(ctx.device, src0->data, src1->data, dst->data,
+-            260, 8192, src1->ne[1], /*out_f32 =*/ true, ctx.stream());
++    static const bool f16out = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_DOWN_F16OUT");
++        return !(env && env[0] == '0');
++    }();
++    if (!f16out) {
++        return ggml_cuda_qwen4_dense_lt_gemm(ctx.device, src0->data, src1->data, dst->data,
++                260, 8192, src1->ne[1], /*out_f32 =*/ true, ctx.stream());
++    }
++    // same as the fused post+down path: the 16-bit-output kernels plus a convert beat the
++    // f32-output kernels at this shape
++    static const bool down_dbg = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_DOWN_DEBUG");
++        return !(env && env[0] == '0');
++    }();
++    if (down_dbg) {
++        static bool once = false;
++        if (!once) {
++            once = true;
++            GGML_LOG_INFO("%s: HC down GEMM on the hipBLASLt 16-bit-out path, P=%lld\n",
++                    __func__, (long long) src1->ne[1]);
++        }
++    }
++    ggml_cuda_pool_alloc<nv_bfloat16> result(ctx.pool(), ggml_nelements(dst));
++    if (!ggml_cuda_qwen4_dense_lt_gemm(ctx.device, src0->data, src1->data, result.get(),
++            260, 8192, src1->ne[1], /*out_f32 =*/ false, ctx.stream())) {
++        return false;
++    }
++    ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(result.get(), (float *) dst->data, ggml_nelements(dst), ctx.stream());
++    return true;
+ #else
+     GGML_UNUSED_VARS(ctx, src0, src1, dst);
+     return false;
+@@ -2794,6 +2909,13 @@ static bool ggml_cuda_qwen4_router_bf16(ggml_backend_cuda_context & ctx, const g
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
+ // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    // LLAMA_HIP_QWEN4_HC_Q8: swap the unquantized HC projection weight for its Q8_0 shadow on
++    // the decode shapes. The shadow shares src0's buffer handle so the device checks and the
++    // fallbacks below still see the original allocation.
++    ggml_tensor hc_q8_shadow;
++    if (ggml_cuda_qwen4_hc_q8_substitute(src0, src1, &hc_q8_shadow)) {
++        src0 = &hc_q8_shadow;
++    }
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+ 
+@@ -5289,9 +5411,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) &&
+                 op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_DSV4_HC_POST:
+-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
++            // P5b: the residual streams can be bf16 (and then the output is bf16 too)
++            return op->src[0]->type == GGML_TYPE_F32 &&
++                (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_BF16) &&
+                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
+-                op->type == GGML_TYPE_F32;
++                op->type == op->src[1]->type;
+         case GGML_OP_FLASH_ATTN_EXT:
+             // Q is read as F32 (a BF16 Q is not supported yet)
+             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+@@ -5511,6 +5635,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_qwen4_moe_lds_check") == 0) {
+         return (void *)ggml_cuda_qwen4_moe_lds_check;
+     }
++    if (strcmp(name, "ggml_backend_qwen4_hc_q8_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_hc_q8_prepare;
++    }
+     if (strcmp(name, "ggml_backend_qwen4_router_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_router_prepare;
+     }
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cu b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+index f9f5b4e..f2965ea 100644
+--- a/ggml/src/ggml-cuda/qwen4-attn-proj.cu
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+@@ -465,6 +465,37 @@ __global__ void qwen4_attn_proj_pack_q8_0_kernel(const __half * __restrict__ src
+     }
+ }
+ 
++// BF16 -> block_q8_0. The Qwen4 HC projections (hc_*_up, hc_*_down_inject, output_hc_*) are
++// unquantized bf16 in the GGUF and make up ~685 MiB of the per-token decode weight traffic;
++// the shadow halves that read. Scale is written as f16 (block_q8_0.d is ggml_half).
++__global__ void qwen4_pack_q8_0_bf16_kernel(const nv_bfloat16 * __restrict__ src,
++                                            std::uint8_t * __restrict__ dst, long long nblocks) {
++    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    const nv_bfloat16 * x = src + b * 32;
++    float amax = 0.0F;
++    for (int i = 0; i < 32; ++i) {
++        amax = fmaxf(amax, fabsf(__bfloat162float(x[i])));
++    }
++    const float d  = amax / 127.0F;
++    const float id = d != 0.0F ? 1.0F / d : 0.0F;
++    std::uint8_t * out = dst + b * 34;
++    const std::uint16_t dh = __half_as_ushort(__float2half_rn(d));
++    __builtin_memcpy(out, &dh, 2);
++    for (int i = 0; i < 32; ++i) {
++        out[2 + i] = (std::uint8_t) (std::int8_t) roundf(__bfloat162float(x[i]) * id);
++    }
++}
++void ggml_cuda_qwen4_pack_q8_0_bf16(const void * src, void * dst, int64_t nelem, cudaStream_t stream) {
++    const long long nblocks = nelem / 32;
++    const int threads = 256;
++    const long long blocks = (nblocks + threads - 1) / threads;
++    qwen4_pack_q8_0_bf16_kernel<<<(unsigned) blocks, threads, 0, stream>>>(
++            static_cast<const nv_bfloat16 *>(src), static_cast<std::uint8_t *>(dst), nblocks);
++}
++
+ void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream) {
+     const long long nblocks = nelem / 32;
+     const int threads = 256;
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cuh b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+index 1d3b7ca..86c12d5 100644
+--- a/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+@@ -28,3 +28,6 @@ const void * ggml_backend_cuda_qwen4_attn_proj_shadow(const ggml_tensor * wq, co
+ 
+ // F16 -> block_q8_0, defined next to the fused kernel
+ void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream);
++
++// BF16 -> block_q8_0, used for the Qwen4 HC weight shadows (LLAMA_HIP_QWEN4_HC_Q8)
++void ggml_cuda_qwen4_pack_q8_0_bf16(const void * src, void * dst, int64_t nelem, cudaStream_t stream);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 942b503..3c244e1 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6962,8 +6962,10 @@ struct ggml_tensor * ggml_dsv4_hc_post(
+         struct ggml_tensor  * post,
+         struct ggml_tensor  * comb) {
+     GGML_ASSERT(x->type == GGML_TYPE_F32);
+-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
++    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+     GGML_ASSERT(post->type == GGML_TYPE_F32);
++    // the scatter-comb variant only exists on the f32 path
++    GGML_ASSERT(!comb || residual->type == GGML_TYPE_F32);
+ 
+     const int64_t n_embd   = x->ne[0];
+     const int64_t n_tokens = x->ne[1];
+@@ -6990,7 +6992,7 @@ struct ggml_tensor * ggml_dsv4_hc_post(
+         GGML_ASSERT(comb->ne[3] == 1);
+     }
+ 
+-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, residual->type, n_embd, hc, n_tokens);
+ 
+     result->op     = GGML_OP_DSV4_HC_POST;
+     result->src[0] = x;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index af1a6da..a39bbf6 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2355,6 +2355,47 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    // Qwen4 HC decode projections: a Q8_0 shadow of the unquantized bf16 hc_*_up /
++    // hc_*_down_inject / output_hc_* weights (LLAMA_HIP_QWEN4_HC_Q8=1). Built at load, before
++    // any graph capture, so the decode GEMV never allocates mid-graph.
++    const char * hc_q8_env = std::getenv("LLAMA_HIP_QWEN4_HC_Q8");
++    if (arch == LLM_ARCH_QWEN4EXP && hc_q8_env && std::strcmp(hc_q8_env, "1") == 0) {
++        using hc_prepare_fn = size_t (*)(const ggml_tensor *);
++        size_t hc_shadow_bytes = 0;
++        int    hc_shadow_count = 0;
++        const int64_t hc_start = ggml_time_us();
++        const auto prepare_hc = [&](const ggml_tensor * t) {
++            if (!t || !t->buffer) {
++                return;
++            }
++            const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
++            const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++            if (!reg) {
++                return;
++            }
++            const auto prepare = reinterpret_cast<hc_prepare_fn>(
++                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_hc_q8_prepare"));
++            if (prepare) {
++                const size_t added = prepare(t);
++                hc_shadow_bytes += added;
++                hc_shadow_count += added != 0;
++            }
++        };
++        for (const auto & layer : layers) {
++            prepare_hc(layer.hc_attn_up);
++            prepare_hc(layer.hc_attn_down_inject);
++            prepare_hc(layer.hc_ffn_up);
++            prepare_hc(layer.hc_ffn_down_inject);
++            prepare_hc(layer.nextn.hc_head_down);
++            prepare_hc(layer.nextn.hc_head_up);
++        }
++        prepare_hc(hc_head_down);
++        prepare_hc(hc_head_up);
++        LLAMA_LOG_INFO("%s: Qwen4 HC Q8_0 shadows for %d tensors, %.2f MiB in %.2f ms\n",
++                __func__, hc_shadow_count, hc_shadow_bytes / (1024.0 * 1024.0),
++                (ggml_time_us() - hc_start) / 1000.0);
++    }
++
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 2def784..8fb7ec4 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -396,8 +396,25 @@ static bool hc_bf16_streams() {
+     return enabled;
+ }
+ 
++// P5b: HC residual streams S in bf16. The post kernel's traffic halves, but it is latency
++// bound at prefill batch sizes, so end-to-end stays at parity (pp8192 within +-1 % over 8
++// counterbalanced runs) and this is opt-in. It uses its own switch because P5
++// (hc_bf16_streams, normalized streams) is on by default and *does* pay.
++static bool hc_bf16_residual() {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_BF16_RESIDUAL");
++        return env && env[0] == '1';
++    }();
++    return enabled;
++}
++
+ // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
+ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
++    // P5b: the residual streams can be bf16; the mean is only used for layer-input
++    // embeddings, so pay one convert instead of threading bf16 through this path.
++    if (x->type == GGML_TYPE_BF16) {
++        x = ggml_cast(ctx, x, GGML_TYPE_F32);
++    }
+     const int64_t n_embd = x->ne[0];
+     const int64_t hc     = x->ne[1];
+     const int64_t nt     = x->ne[2];
+@@ -425,14 +442,26 @@ llama_model_qwen4exp::graph::build_hc_mix(
+     const int64_t hc_dim = hc * n_embd;
+     const int64_t nt     = x->ne[2];
+ 
++    // P5b: the residual streams S can be bf16 (LLAMA_HIP_QWEN4_HC_BF16_STREAMS).
++    // The head mixer (il < 0) keeps the f32 path because it multiplies the streams
++    // with a sigmoid elementwise.
++    if (x->type == GGML_TYPE_BF16 && il < 0) {
++        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
++    }
++
+     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
+     // the converter folded each gamma to (1 + w)
+-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
++    ggml_tensor * w_norm_t = w_norm;
++    if (x->type == GGML_TYPE_BF16 && w_norm->type != GGML_TYPE_BF16) {
++        // the gamma cast is absorbed by the fused post+norm kernel (bf16 gamma read)
++        w_norm_t = ggml_cast(ctx0, w_norm, GGML_TYPE_BF16);
++    }
++    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm_t);
+     // P5: keep the normalized HC streams in bf16 (LLAMA_HIP_QWEN4_HC_BF16_STREAMS). The fused
+     // post+norm kernel absorbs the cast, so the f32 tensor never reaches DRAM: the post-norm write,
+     // the gated-mix read and the HC down-projection input all move half the bytes. The head mixer
+     // (il < 0) keeps the f32 path because it multiplies the streams with a sigmoid elementwise.
+-    if (hc_bf16_streams() && il >= 0 && cparams.fused_dsv4_hc_pre) {
++    if (hc_bf16_streams() && il >= 0 && cparams.fused_dsv4_hc_pre && xn->type != GGML_TYPE_BF16) {
+         xn = ggml_cast(ctx0, xn, GGML_TYPE_BF16);
+     }
+     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+@@ -512,7 +541,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+         ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
+         b = ggml_repeat_4d(ctx0, b, n_embd, hc, nt, 1);
+ 
+-        cur = ggml_add(ctx0, residual, ggml_mul(ctx0, b, w));
++        // P5b: this fallback computes in f32; convert the bf16 residual in and out
++        ggml_tensor * res = residual;
++        const bool res_bf16 = res->type == GGML_TYPE_BF16;
++        if (res_bf16) {
++            res = ggml_cast(ctx0, res, GGML_TYPE_F32);
++        }
++        cur = ggml_add(ctx0, res, ggml_mul(ctx0, b, w));
++        if (res_bf16) {
++            cur = ggml_cast(ctx0, cur, GGML_TYPE_BF16);
++        }
+     }
+     cb(cur, "hc_combine", il);
+ 
+@@ -559,9 +597,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+     // the wide residual starts as hc identical copies of the embedding
+-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+-            n_embd, hc, n_tokens, 1);
++    // P5b: keep the residual streams S in bf16; cast the embedding once instead of the
++    // 4x wider residual, then repeat in bf16.
++    ggml_tensor * res_init = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
++    if (hc_bf16_residual()) {
++        res_init = ggml_cast(ctx0, res_init, GGML_TYPE_BF16);
++    }
++    ggml_tensor * res_hc = ggml_repeat_4d(ctx0, res_init, n_embd, hc, n_tokens, 1);
+     cb(res_hc, "hc_init", -1);
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+@@ -625,7 +667,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     }
+ 
+     // the MTP head reads the hc-wide residual, before the final mixer
+-    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
++    // P5b: the drafter's eh_proj expects f32, so pay one convert on this rare edge
++    ggml_tensor * h_nextn_src = res_hc;
++    if (h_nextn_src->type == GGML_TYPE_BF16) {
++        h_nextn_src = ggml_cast(ctx0, h_nextn_src, GGML_TYPE_F32);
++    }
++    res->t_h_nextn = ggml_reshape_2d(ctx0, h_nextn_src, n_embd*hc, h_nextn_src->ne[2]);
+     cb(res->t_h_nextn, "h_nextn", -1);
+     ggml_build_forward_expand(gf, res->t_h_nextn);
+ 
+@@ -1729,6 +1776,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+     const int64_t hc      = hparams.dsv4_hc_mult;
+     const int64_t hc_dim  = hc * n_embd;
+ 
++    // P5b: the residual streams may be bf16. The PLE path (norm/query dot products and the
++    // conv) stays f32 to keep its numerics untouched; convert on the way in and out.
++    const bool hidden_bf16 = hidden->type == GGML_TYPE_BF16;
++    if (hidden_bf16) {
++        hidden = ggml_cast(ctx0, hidden, GGML_TYPE_F32);
++    }
++
+     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
+     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+ 
+@@ -1798,5 +1852,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
+     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+     cb(conv_out, "ple_conv_out", il);
+ 
+-    return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
++    ggml_tensor * ple_out = ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
++    if (hidden_bf16) {
++        ple_out = ggml_cast(ctx0, ple_out, GGML_TYPE_BF16);
++    }
++    return ple_out;
+ }
+-- 
+2.43.0
+

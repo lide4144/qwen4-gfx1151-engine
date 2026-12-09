@@ -1,0 +1,377 @@
+From 4d24437ff3dc7508d4d5e6e7c869732b7c5f4a81 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sat, 5 Dec 2026 23:50:07 -0800
+Subject: [PATCH 15/42] ggml-cuda: f16 qkv+gate shadow through hipBLASLt for
+ Qwen4 prefill (pp8192 +2.54%, PPL +0.3-0.4%)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 152 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/qwen4-dense-lt.cu  |  33 +++---
+ ggml/src/ggml-cuda/qwen4-dense-lt.cuh |  11 +-
+ src/llama-model.cpp                   |  34 ++++++
+ 4 files changed, 209 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 264c5cb..49f101f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,5 +1,6 @@
+ #include "moe-ffn-qwen4.cuh"
+ #include "moe-i4r.cuh"
++#include <unordered_set>
+ #include "ggml-cuda.h"
+ #include "ggml-cpp.h"
+ #include "ggml-impl.h"
+@@ -1053,6 +1054,8 @@ struct ggml_backend_cuda_buffer_context {
+     std::unordered_map<const void *, ggml_backend_buffer_ptr> qwen4_dense_router;
+     // merged shared-expert gate+up weight (P6)
+     std::unordered_map<const void *, ggml_cuda_qwen4_se_sidecar> qwen4_se_merged;
++    // f16 shadows of the GDN qkv+gate projection (P1a)
++    std::unordered_map<const void *, ggml_backend_buffer_ptr> qwen4_dense_shadow;
+ #endif
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+@@ -1205,6 +1208,147 @@ static const void * ggml_backend_cuda_qwen4_router_shadow(const ggml_tensor * w,
+     return it == ctx->qwen4_dense_router.end() ? nullptr : ggml_backend_buffer_get_base(it->second.get());
+ }
+ 
++// P1a: f16 shadow of the GDN qkv+gate projection. 14 of the 30 layers carry Q6_K weights and
++// fall back to per-call dequant + rocBLAS at prefill sizes (2.6 ms/call vs 2.4 for Q4_K
++// MMQ). f16 keeps the precision the Q6_K fallback already used and is more accurate than the
++// Q4_K weights it replaces for the other 16 layers, so the quality gate sees only the GEMM
++// order change. The original quantized weight stays untouched for decode and every fallback.
++static bool ggml_backend_cuda_qwen4_dense_shadow_shape(const ggml_tensor * w) {
++    const std::string n(w->name);
++    if (n.find(".attn_qkv_gate.weight") != std::string::npos) {
++        return w->ne[0] == 2048 && w->ne[1] == 12288;
++    }
++    return false;
++}
++
++static size_t ggml_backend_cuda_qwen4_dense_shadow_prepare(const ggml_tensor * w) {
++    if (!w || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) {
++        return 0;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    if (!ggml_cuda_qwen4_dense_lt_device(ctx->device)) {
++        return 0;
++    }
++    if (w->ne[2] != 1 || w->ne[3] != 1 || w->view_src || !w->data || !ggml_is_contiguous(w)) {
++        return 0;
++    }
++    if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) {
++        return 0;
++    }
++    if (!ggml_backend_cuda_qwen4_dense_shadow_shape(w)) {
++        return 0;
++    }
++    {
++        const char * env = getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW_QKV");
++        if (env && env[0] == '0') {
++            return 0;
++        }
++    }
++    auto & shadows = ctx->qwen4_dense_shadow;
++    if (shadows.count(w->data)) {
++        return 0;
++    }
++
++    const size_t bytes = ggml_nelements(w) * sizeof(half);
++    ggml_backend_buffer_ptr shadow(ggml_backend_buft_alloc_buffer(w->buffer->buft, bytes));
++    if (!shadow) {
++        GGML_LOG_WARN("%s: %s: f16 dense shadow allocation failed\n", __func__, w->name);
++        return 0;
++    }
++    ggml_cuda_set_device(ctx->device);
++    const auto stream = cudaStreamPerThread;
++    const auto to_f16 = ggml_get_to_fp16_cuda(w->type);
++    if (!to_f16) {
++        return 0;
++    }
++    to_f16(w->data, static_cast<half *>(ggml_backend_buffer_get_base(shadow.get())),
++            ggml_nelements(w), stream);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    shadows.emplace(w->data, std::move(shadow));
++    return bytes;
++}
++
++static const void * ggml_backend_cuda_qwen4_dense_shadow(const ggml_tensor * w, int device) {
++    if (!w || !w->buffer || !ggml_backend_buffer_is_cuda(w->buffer)) {
++        return nullptr;
++    }
++    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(w->buffer->context);
++    if (ctx->device != device) {
++        return nullptr;
++    }
++    const auto it = ctx->qwen4_dense_shadow.find(w->data);
++    return it == ctx->qwen4_dense_shadow.end() ? nullptr : ggml_backend_buffer_get_base(it->second.get());
++}
++
++// P1a: run the dense prefill GEMM in f16 through hipBLASLt. The GEMM writes f16 and a
++// separate convert produces the f32 output: hipBLASLt's f32-output kernels are 1.1-1.7x
++// slower than the 16-bit-output ones on gfx1151, which eats the entire gain at these shapes
++// (bench_lt: qkv 2.96 ms f32-out vs 1.80 ms 16-bit-out + ~0.03 ms convert). Decode
++// (ne11 < 128) and any hipBLASLt failure keep the old path.
++static bool ggml_cuda_qwen4_dense_shadow_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
++        const ggml_tensor * src1, ggml_tensor * dst) {
++#ifdef GGML_USE_HIP
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW");
++        return !(env && env[0] == '0');
++    }();
++    if (!enabled || !ggml_cuda_qwen4_dense_lt_enabled() || !ggml_cuda_qwen4_dense_lt_device(ctx.device)) {
++        return false;
++    }
++    const void * shadow = ggml_backend_cuda_qwen4_dense_shadow(src0, ctx.device);
++    if (!shadow) {
++        return false;
++    }
++    const auto skip = [&](const char * why) {
++        static const bool dbg = getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW_DEBUG") != nullptr;
++        static std::unordered_set<const void *> seen;
++        if (dbg && seen.insert(src0->data).second) {
++            GGML_LOG_INFO("%s: shadow %s skipped (%s): src0=%d src1=%d dst=%d ne11=%lld contig1=%d contigd=%d\n",
++                    __func__, src0->name, why, (int) src0->type, (int) src1->type, (int) dst->type,
++                    (long long) src1->ne[1], (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst));
++        }
++        return false;
++    };
++    if (dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
++            (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q6_K)) {
++        return skip("type");
++    }
++    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[1] < 128 ||
++            src1->ne[2] != 1 || src1->ne[3] != 1 ||
++            dst->ne[0] != src0->ne[1] || dst->ne[1] != src1->ne[1] ||
++            dst->ne[2] != 1 || dst->ne[3] != 1 ||
++            !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || ggml_get_src_scale(dst, 0)) {
++        return skip("shape/contig");
++    }
++    {
++        static const bool dbg = getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW_DEBUG") != nullptr;
++        static std::unordered_set<const void *> seen;
++        if (dbg && seen.insert(src0->data).second) {
++            GGML_LOG_INFO("%s: shadow %s used: N=%lld K=%lld P=%lld\n", __func__, src0->name,
++                    (long long) src0->ne[1], (long long) src0->ne[0], (long long) src1->ne[1]);
++        }
++    }
++    const int64_t k = src0->ne[0];
++    const int64_t n = src0->ne[1];
++    const int64_t p = src1->ne[1];
++    ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t) k * p);
++    ggml_get_to_fp16_cuda(GGML_TYPE_F32)(src1->data, x_f16.get(), (size_t) k * p, ctx.stream());
++    ggml_cuda_pool_alloc<half> y_f16(ctx.pool(), (size_t) n * p);
++    if (!ggml_cuda_qwen4_dense_lt_gemm(ctx.device, shadow, x_f16.get(), y_f16.get(),
++            n, k, p, /*out_f32 =*/ false, ctx.stream(), /*in_f16 =*/ true)) {
++        return false;
++    }
++    ggml_get_to_fp32_cuda(GGML_TYPE_F16)(y_f16.get(), (float *) dst->data, (size_t) n * p, ctx.stream());
++    static const bool logged = (GGML_LOG_INFO("%s: Qwen4 dense f16 shadow GEMM active\n", __func__), true);
++    GGML_UNUSED(logged);
++    return true;
++#else
++    GGML_UNUSED_VARS(ctx, src0, src1, dst);
++    return false;
++#endif
++}
++
+ // True when the tensor is a plain weights tensor resident on this device.
+ bool ggml_backend_cuda_qwen4_weights_tensor(const ggml_tensor * t, int device) {
+     if (!t || !t->data || t->view_src || !t->buffer || !t->buffer->context) {
+@@ -2491,10 +2635,15 @@ static bool ggml_cuda_qwen4_router_bf16(ggml_backend_cuda_context & ctx, const g
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
++
+     if (ggml_cuda_qwen4_router_bf16(ctx, src0, src1, dst)) {
+         return false;
+     }
+ 
++    if (ggml_cuda_qwen4_dense_shadow_gemm(ctx, src0, src1, dst)) {
++        return false;
++    }
++
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+     }
+@@ -5169,6 +5318,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_qwen4_se_gate_up_prepare") == 0) {
+         return (void *)ggml_backend_cuda_qwen4_se_gate_up_prepare;
+     }
++    if (strcmp(name, "ggml_backend_qwen4_dense_shadow_prepare") == 0) {
++        return (void *)ggml_backend_cuda_qwen4_dense_shadow_prepare;
++    }
+ #endif
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+diff --git a/ggml/src/ggml-cuda/qwen4-dense-lt.cu b/ggml/src/ggml-cuda/qwen4-dense-lt.cu
+index 47586f0..5e6b321 100644
+--- a/ggml/src/ggml-cuda/qwen4-dense-lt.cu
++++ b/ggml/src/ggml-cuda/qwen4-dense-lt.cu
+@@ -40,7 +40,7 @@ struct qwen4_lt_shape {
+ struct qwen4_lt_dev {
+     hipblasLtHandle_t handle = nullptr;
+     void * ws = nullptr;
+-    std::map<std::array<int64_t, 4>, qwen4_lt_shape> shapes;
++    std::map<std::array<int64_t, 5>, qwen4_lt_shape> shapes;
+ };
+ 
+ std::mutex g_lt_mutex;
+@@ -107,8 +107,8 @@ float qwen4_lt_time_algo(qwen4_lt_dev * dev, const qwen4_lt_shape & s, const hip
+     return ms;
+ }
+ 
+-qwen4_lt_shape * qwen4_lt_get_shape(qwen4_lt_dev * dev, int64_t n, int64_t k, int64_t p, bool out_f32) {
+-    const std::array<int64_t, 4> key = { n, k, p, out_f32 ? 1 : 0 };
++qwen4_lt_shape * qwen4_lt_get_shape(qwen4_lt_dev * dev, int64_t n, int64_t k, int64_t p, bool out_f32, bool in_f16) {
++    const std::array<int64_t, 5> key = { n, k, p, out_f32 ? 1 : 0, in_f16 ? 1 : 0 };
+     auto it = dev->shapes.find(key);
+     if (it != dev->shapes.end()) {
+         return it->second.usable ? &it->second : nullptr;
+@@ -130,8 +130,8 @@ qwen4_lt_shape * qwen4_lt_get_shape(qwen4_lt_dev * dev, int64_t n, int64_t k, in
+         return fail();
+     }
+ 
+-    const hipDataType io  = HIP_R_16BF;
+-    const hipDataType out = out_f32 ? HIP_R_32F : HIP_R_16BF;
++    const hipDataType io  = in_f16 ? HIP_R_16F : HIP_R_16BF;
++    const hipDataType out = out_f32 ? HIP_R_32F : (in_f16 ? HIP_R_16F : HIP_R_16BF);
+     if (hipblasLtMatrixLayoutCreate(&s.a, io, k, n, k) != HIPBLAS_STATUS_SUCCESS ||
+         hipblasLtMatrixLayoutCreate(&s.b, io, k, p, k) != HIPBLAS_STATUS_SUCCESS ||
+         hipblasLtMatrixLayoutCreate(&s.c, out, n, p, n) != HIPBLAS_STATUS_SUCCESS ||
+@@ -188,12 +188,12 @@ bool ggml_cuda_qwen4_dense_lt_device(int device) {
+     return ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151;
+ }
+ 
+-bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void * x_bf16, void * y,
+-        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream) {
++bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_data, const void * x_data, void * y,
++        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream, bool in_f16) {
+     if (!ggml_cuda_qwen4_dense_lt_enabled() || !ggml_cuda_qwen4_dense_lt_device(device)) {
+         return false;
+     }
+-    if (!w_bf16 || !x_bf16 || !y || n <= 0 || k <= 0 || p <= 0) {
++    if (!w_data || !x_data || !y || n <= 0 || k <= 0 || p <= 0) {
+         return false;
+     }
+ 
+@@ -204,7 +204,7 @@ bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void *
+     if (!dev) {
+         return false;
+     }
+-    qwen4_lt_shape * s = qwen4_lt_get_shape(dev, n, k, p, out_f32);
++    qwen4_lt_shape * s = qwen4_lt_get_shape(dev, n, k, p, out_f32, in_f16);
+     if (!s) {
+         return false;
+     }
+@@ -219,7 +219,7 @@ bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void *
+             float best_ms = 0.0f;
+             int   best_i  = -1;
+             for (int i = 0; i < s->n_algo; ++i) {
+-                const float ms = qwen4_lt_time_algo(dev, *s, s->algo[i], w_bf16, x_bf16, y, stream);
++                const float ms = qwen4_lt_time_algo(dev, *s, s->algo[i], w_data, x_data, y, stream);
+                 if (ms > 0.0f && (best_i < 0 || ms < best_ms)) {
+                     best_ms = ms;
+                     best_i  = i;
+@@ -232,13 +232,14 @@ bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void *
+         if (best != 0) {
+             std::swap(s->algo[0], s->algo[best]);
+         }
+-        GGML_LOG_INFO("%s: hipBLASLt N=%" PRId64 " K=%" PRId64 " P=%" PRId64 " %s: algo %d of %d\n",
+-                __func__, n, k, p, out_f32 ? "f32" : "bf16", best, s->n_algo);
++        GGML_LOG_INFO("%s: hipBLASLt N=%" PRId64 " K=%" PRId64 " P=%" PRId64 " %s/%s: algo %d of %d\n",
++                __func__, n, k, p, in_f16 ? "f16" : "bf16", out_f32 ? "f32" : (in_f16 ? "f16" : "bf16"),
++                best, s->n_algo);
+     }
+ 
+     const float alpha = 1.0f;
+     const float beta  = 0.0f;
+-    const hipblasStatus_t st = hipblasLtMatmul(dev->handle, s->op, &alpha, w_bf16, s->a, x_bf16, s->b,
++    const hipblasStatus_t st = hipblasLtMatmul(dev->handle, s->op, &alpha, w_data, s->a, x_data, s->b,
+             &beta, y, s->c, y, s->d, &s->algo[0].algo, dev->ws, QWEN4_LT_WORKSPACE, stream);
+     return st == HIPBLAS_STATUS_SUCCESS;
+ }
+@@ -254,9 +255,9 @@ bool ggml_cuda_qwen4_dense_lt_device(int device) {
+     return false;
+ }
+ 
+-bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void * x_bf16, void * y,
+-        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream) {
+-    GGML_UNUSED_VARS(device, w_bf16, x_bf16, y, n, k, p, out_f32, stream);
++bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_data, const void * x_data, void * y,
++        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream, bool in_f16) {
++    GGML_UNUSED_VARS(device, w_data, x_data, y, n, k, p, out_f32, stream, in_f16);
+     return false;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/qwen4-dense-lt.cuh b/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
+index d71ac95..c8c9451 100644
+--- a/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
++++ b/ggml/src/ggml-cuda/qwen4-dense-lt.cuh
+@@ -11,11 +11,12 @@ bool ggml_cuda_qwen4_dense_lt_enabled();
+ // gfx1151 gate shared by the Qwen4 dense-layer paths.
+ bool ggml_cuda_qwen4_dense_lt_device(int device);
+ 
+-// C[N,P] = W[N,K]^T * X[P,K]^T for BF16 W/X with an F32 or BF16 output, using a
+-// hipBLASLt algorithm cached per (N,K,P,output type). Returns false when hipBLASLt is
+-// not usable for the shape or the call failed, so the caller keeps its old path.
+-bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_bf16, const void * x_bf16, void * y,
+-        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream);
++// C[N,P] = W[N,K]^T * X[P,K]^T for f16 or bf16 W/X with an f32 or 16-bit output, using a
++// hipBLASLt algorithm cached per (N,K,P,precision,output type). Returns false when hipBLASLt
++// is not usable for the shape or the call failed, so the caller keeps its old path.
++// in_f16 selects f16 A/B operands instead of bf16 (one cached algorithm per precision).
++bool ggml_cuda_qwen4_dense_lt_gemm(int device, const void * w_data, const void * x_data, void * y,
++        int64_t n, int64_t k, int64_t p, bool out_f32, cudaStream_t stream, bool in_f16 = false);
+ 
+ // True when the tensor is a plain weights tensor resident on this device (not a compute
+ // buffer, not a view), which is what the prepared sidecars are keyed by.
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7325186..ae9a68c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2295,6 +2295,40 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+             LLAMA_LOG_INFO("%s: Qwen4 merged shared-expert gate+up for %d layers, %.2f MiB in %.2f ms\n",
+                     __func__, se_count, se_bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
+         }
++
++        // P1a: f16 shadow of the GDN qkv+gate projection, where 14 of the 30 layers
++        // otherwise fall back to per-call dequant + rocBLAS at prefill sizes.
++        size_t shadow_bytes = 0;
++        int    shadow_count = 0;
++        const char * shadow_env = std::getenv("LLAMA_HIP_QWEN4_DENSE_SHADOW");
++        if (!shadow_env || std::strcmp(shadow_env, "0") != 0) {
++            const int64_t start = ggml_time_us();
++            using shadow_prepare_fn = size_t (*)(const ggml_tensor *);
++            for (const auto & layer : layers) {
++                const ggml_tensor * targets[2] = {
++                    layer.wqkv_z, nullptr,
++                };
++                for (const ggml_tensor * t : targets) {
++                    if (!t) {
++                        continue;
++                    }
++                    const auto [dev, reg] = layer_dev_reg(t);
++                    GGML_UNUSED(dev);
++                    if (!reg) {
++                        continue;
++                    }
++                    const auto prepare = reinterpret_cast<shadow_prepare_fn>(
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_qwen4_dense_shadow_prepare"));
++                    if (prepare) {
++                        const size_t added = prepare(t);
++                        shadow_bytes += added;
++                        shadow_count += added != 0;
++                    }
++                }
++            }
++            LLAMA_LOG_INFO("%s: Qwen4 dense f16 shadows for %d tensors, %.2f MiB in %.2f ms\n",
++                    __func__, shadow_count, shadow_bytes / (1024.0 * 1024.0), (ggml_time_us() - start) / 1000.0);
++        }
+     }
+ 
+     return true;
+-- 
+2.43.0
+

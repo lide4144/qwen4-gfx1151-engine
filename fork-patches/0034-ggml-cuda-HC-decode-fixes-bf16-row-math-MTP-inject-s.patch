@@ -1,0 +1,730 @@
+From c20ed5afab659f93df76e0d65c13105c8010d717 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Tue, 8 Dec 2026 06:55:20 -0800
+Subject: [PATCH 34/42] ggml-cuda: HC decode fixes (bf16 row math, MTP inject
+ stride, aligned Q8_0 shadow, grid autosize); MTP multi-token fusion
+ default-on
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu          | 316 ++++++++++++++-----------
+ ggml/src/ggml-cuda/dsv4-hc.cuh         |  15 +-
+ ggml/src/ggml-cuda/fusion.cu           |  13 +-
+ ggml/src/ggml-cuda/ggml-cuda.cu        |  45 +++-
+ ggml/src/ggml-cuda/qwen4-attn-proj.cu  |  33 +++
+ ggml/src/ggml-cuda/qwen4-attn-proj.cuh |   3 +
+ 6 files changed, 270 insertions(+), 155 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 7ae1d71..0e3a8e5 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1114,7 +1114,9 @@ struct state {
+     float    down[kMaxTokens * kRows];
+ };
+ 
+-// The next item of a phase, for the whole block.
++// The next item of a phase, for the whole block. A device work queue rather than a fixed
++// per-block range: the occupancy API's resident count is a hint, and a block that is never
++// made resident must not own items, or the counter barrier below can never complete.
+ static __device__ __forceinline__ unsigned hc_take(unsigned * counter) {
+     __shared__ unsigned item;
+     __syncthreads();     // readers of the previous item
+@@ -1125,20 +1127,22 @@ static __device__ __forceinline__ unsigned hc_take(unsigned * counter) {
+     return item;
+ }
+ 
+-// Publishes the block's writes, then counts its item done.
+-static __device__ __forceinline__ void hc_done(unsigned * counter) {
++// Publishes the block's writes, then adds the phase items it finished.
++static __device__ __forceinline__ void hc_done(unsigned * counter, unsigned n) {
+     __threadfence();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        __hip_atomic_fetch_add(counter, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
++        __hip_atomic_fetch_add(counter, n, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+     }
+ }
+ 
+ // Waits for `count` done items, then reads their writes from L2.
+ static __device__ __forceinline__ void hc_wait(unsigned * counter, unsigned count) {
+     if (threadIdx.x == 0) {
++        // ~130 blocks spin on this counter while the phase-0 blocks still have to stream their
++        // own data, so keep the poll rate low (64 = a few hundred ns between probes).
+         while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < count) {
+-            __builtin_amdgcn_s_sleep(1);
++            __builtin_amdgcn_s_sleep(64);
+         }
+     }
+     __syncthreads();
+@@ -1149,18 +1153,25 @@ struct alignas(8) hc_bf16x4 {
+     nv_bfloat16 lane[4];
+ };
+ 
+-// combine + RMSNorm + Q8_1 (phase 0), then down projection + SiLU + Q8_1 quantize of the
+-// activation + up projection + gated mix, all in one launch. Every block waits for all
+-// down rows (each row cut kDownSplit ways across the waves), rebuilds the 256 value up
+-// activation in its own LDS, then takes up/mix items of kUpCols columns x 4 streams. The
+-// grid is capped at the resident block count so the device-counter barriers cannot
+-// deadlock, and the item counts are ~2x the grid so the tail is short.
++// combine + RMSNorm + quantize (phase 0), then down projection + SiLU + quantize of the
++// activation + up projection + gated mix, all in one launch. Every block waits for all down
++// rows (each row cut kDownSplit ways across the waves), rebuilds the 256 value up activation
++// in its own LDS, then takes up/mix items of kUpCols columns x 4 streams. Items are handed out
++// through device counters, so no block owns work it might never run, and the grid is sized to
++// the resident block count with whole rounds per phase.
++
++// Aligned Q8_0 loads: the shadow stores the 32 codes of a block contiguously (32 B) with the
++// f16 scales in a separate array, so a lane reads 16 codes (down) or 8 codes (up) at once
++// instead of four 2-byte halves of a 34-byte block_q8_0.
+ template <bool wq8>
+ static __global__ void __launch_bounds__(kThreads)
+ hc_down_up_mix(
+         const void        * __restrict__ w_down,
+         const void        * __restrict__ w_up,
+-        block_q8_1        * __restrict__ xn_q8,
++        const __half      * __restrict__ w_down_sc,
++        const __half      * __restrict__ w_up_sc,
++        int8_t            * __restrict__ xn_codes,
++        __half            * __restrict__ xn_sc,
+         void              * __restrict__ dst_norm,
+         const float       * __restrict__ x,
+         const void        * __restrict__ residual,
+@@ -1168,16 +1179,21 @@ hc_down_up_mix(
+         const float       * __restrict__ gamma,
+         void              * __restrict__ dst_res,
+         const float       * __restrict__ gate_inject,
++        int64_t            gate_stride,
+         float             * __restrict__ inject,
++        int64_t            inj_stride,
+         float             * __restrict__ mixed,
+-        int64_t inj_stride, int nt, float scale,
++        int nt, float scale,
+         float gate_in, float gate_out, float eps, state * st) {
+     const int lane = (int) (threadIdx.x & 31);
+     const int wave = (int) (threadIdx.x >> 5);
+     const nv_bfloat16 * xn = reinterpret_cast<const nv_bfloat16 *>(dst_norm);
+ 
++    // Aligned quantized blocks: the 32 int8 codes of a block are contiguous (32 B) and the f16
++    // scales live in their own array, so every lane load is a single 8/16 byte access.
+     __shared__ float       gate_s[kMaxTokens][kStreams][kUpCols];
+-    __shared__ block_q8_1  lo_q8[kMaxTokens * kRankBlocks];
++    __shared__ __align__(16) int8_t lo_codes[kMaxTokens * kRank];
++    __shared__ __half      lo_sd[kMaxTokens * kRankBlocks];
+     __shared__ nv_bfloat16 lo_bf16[kMaxTokens * kRank];
+ 
+     // ---- phase 0: identity combine + grouped RMSNorm + Q8_1 quantize, one block per
+@@ -1208,7 +1224,7 @@ hc_down_up_mix(
+                 r = reinterpret_cast<const float4 *>(residual)[base];
+             }
+             const float gate = gate_out *
+-                (1.0f / (1.0f + expf(-(gate_in*gate_inject[t*inj_stride + h]))));
++                (1.0f / (1.0f + expf(-(gate_in*gate_inject[t*gate_stride + h]))));
+             v[it] = { xv.x*gate + r.x, xv.y*gate + r.y, xv.z*gate + r.z, xv.w*gate + r.w };
+             ss += v[it].x*v[it].x + v[it].y*v[it].y + v[it].z*v[it].z + v[it].w*v[it].w;
+             if (res_bf16) {
+@@ -1247,22 +1263,20 @@ hc_down_up_mix(
+             const int c1 = (int) roundf(q1*inv_d);
+             const int c2 = (int) roundf(q2*inv_d);
+             const int c3 = (int) roundf(q3*inv_d);
+-            const int sumi = warp_reduce_sum<8>(c0 + c1 + c2 + c3);
+-            block_q8_1 * blk = xn_q8 + ((int64_t) t*kStreams + h)*(kHidden/QK8_1) + (i >> 3);
++            const int64_t blk = ((int64_t) t*kStreams + h)*(kHidden/QK8_0) + (i >> 3);
+             const int codes = (c0 & 0xff) | ((c1 & 0xff) << 8) | ((c2 & 0xff) << 16) | ((c3 & 0xff) << 24);
+-            reinterpret_cast<int *>(blk->qs)[i & 7] = codes;
++            reinterpret_cast<int *>(xn_codes + blk*32)[i & 7] = codes;
+             if ((i & 7) == 0) {
+-                blk->ds = make_half2(d, d*(float) sumi);
++                xn_sc[blk] = __float2half_rn(d);
+             }
+         }
+-        hc_done(&st->done_post);
++        hc_done(&st->done_post, 1u);
+     }
+     hc_wait(&st->done_post, nt*kStreams);
+ 
+     // ---- down projection: one row per item, the row's 8192 value K dim split across the
+-    // block's waves. A full 8 KiB row per warp leaves only eight block loads in flight and
+-    // thirty-three items for the whole grid, so the row is cut kDownSplit ways here: every
+-    // warp issues one 1 KiB slice (four Q8 blocks per lane group), the partial sums meet in
++    // block's waves. A full 8 KiB row per warp leaves only eight block loads in flight, so the
++    // row is cut kDownSplit ways: every warp issues one 1 KiB slice, the partial sums meet in
+     // LDS and the row is published by the first nt threads.
+     __shared__ float down_part[kDownSplit][kMaxTokens];
+     for (unsigned item; (item = hc_take(&st->taken[0])) < (unsigned) kRows; ) {
+@@ -1272,58 +1286,56 @@ hc_down_up_mix(
+         for (int t = 0; t < kMaxTokens; ++t) {
+             acc[t] = 0.0f;
+         }
+-        constexpr int kSliceBlocks = kDimBlocks / kDownSplit;
+-        constexpr int kSliceGroups = kSliceBlocks / 8;
+-        const int first_block = wave*kSliceBlocks;
+-        const int part_off = (lane & 3)*2;
+-        const int grp      = lane >> 2;
++        const int first_block = wave*kDownSliceBlocks;
++        const int half16 = lane & 1;      // which 16 codes of the 32 value block
++        const int bhalf  = lane >> 1;     // block inside a 16 block group
+         if (wq8) {
+-            const block_q8_0 * wrow = reinterpret_cast<const block_q8_0 *>(w_down) +
+-                (int64_t) row*kDimBlocks + first_block;
+-            int   v0[kSliceGroups];
+-            int   v1[kSliceGroups];
+-            float dw[kSliceGroups];
+-            int   u0[kSliceGroups][kMaxTokens];
+-            int   u1[kSliceGroups][kMaxTokens];
+-            float dx[kSliceGroups][kMaxTokens];
++            // 16 values per lane: two lanes cover one 32 value block, so a lane issues one
++            // 16-byte load per weight block and one per activation block (was 4 x 2-byte).
++            const int8_t * wcodes = reinterpret_cast<const int8_t *>(w_down);
++            const int64_t wrow = (int64_t) row*kDimBlocks + first_block;
+ #pragma unroll
+-            for (int j = 0; j < kSliceGroups; ++j) {
+-                const block_q8_0 * wb = wrow + 8*j + grp;
+-                v0[j] = get_int_b2(wb->qs, part_off);
+-                v1[j] = get_int_b2(wb->qs, part_off + 1);
+-                dw[j] = (float) wb->d;
++            for (int j = 0; j < kDownSliceGroups; ++j) {
++                const int64_t b = wrow + j*16 + bhalf;
++                const int4 wv = *reinterpret_cast<const int4 *>(wcodes + b*32 + half16*16);
++                const float dw = __half2float(w_down_sc[b]);
+                 for (int t = 0; t < nt; ++t) {
+-                    const block_q8_1 * xb = xn_q8 + t*kDimBlocks + first_block + 8*j + grp;
+-                    u0[j][t] = get_int_b4(xb->qs, part_off);
+-                    u1[j][t] = get_int_b4(xb->qs, part_off + 1);
+-                    dx[j][t] = __low2float(xb->ds);
+-                }
+-            }
+-#pragma unroll
+-            for (int j = 0; j < kSliceGroups; ++j) {
+-                for (int t = 0; t < nt; ++t) {
+-                    int dot = ggml_cuda_dp4a(v0[j], u0[j][t], 0);
+-                    dot = ggml_cuda_dp4a(v1[j], u1[j][t], dot);
+-                    acc[t] += (dw[j]*dx[j][t]) * (float) dot;
++                    const int64_t xb = (int64_t) t*kDimBlocks + first_block + j*16 + bhalf;
++                    const int4 xv = *reinterpret_cast<const int4 *>(xn_codes + xb*32 + half16*16);
++                    int dot = ggml_cuda_dp4a(wv.x, xv.x, 0);
++                    dot = ggml_cuda_dp4a(wv.y, xv.y, dot);
++                    dot = ggml_cuda_dp4a(wv.z, xv.z, dot);
++                    dot = ggml_cuda_dp4a(wv.w, xv.w, dot);
++                    acc[t] += (dw*__half2float(xn_sc[xb])) * (float) dot;
+                 }
+             }
+         } else {
+-            constexpr int kSliceVals = kHidden / kDownSplit;
++            // The bf16 fallback row is the full kStreams*kHidden down input, not one stream:
++            // the slice is 8192/8 = 1024 values and the row offset is row*8192.
++            constexpr int kSliceVals     = kStreams*kHidden / kDownSplit;   // 1024
++            constexpr int kBf16Groups    = 4;
++            constexpr int kBf16GroupVals = kSliceVals / kBf16Groups;        // 256
+             const int base = wave*kSliceVals;
+-            const int off  = grp*32 + (lane & 3)*8;
++            const int off  = (lane >> 2)*32 + (lane & 3)*8;
+             const nv_bfloat16 * wrow = reinterpret_cast<const nv_bfloat16 *>(w_down) +
+-                (int64_t) row*kHidden + base;
+-            float wv[8];
++                (int64_t) row*(kStreams*kHidden) + base;
++            float wv[kBf16Groups][8];
+ #pragma unroll
+-            for (int e = 0; e < 8; ++e) {
+-                wv[e] = ggml_cuda_cast<float>(wrow[off + e]);
++            for (int j = 0; j < kBf16Groups; ++j) {
++#pragma unroll
++                for (int e = 0; e < 8; ++e) {
++                    wv[j][e] = ggml_cuda_cast<float>(wrow[j*kBf16GroupVals + off + e]);
++                }
+             }
+             for (int t = 0; t < nt; ++t) {
+                 float sacc = 0.0f;
+-                const nv_bfloat16 * xb = xn + (int64_t) t*kHidden + base + off;
++                const nv_bfloat16 * xb = xn + (int64_t) t*(kStreams*kHidden) + base + off;
+ #pragma unroll
+-                for (int e = 0; e < 8; ++e) {
+-                    sacc += wv[e]*ggml_cuda_cast<float>(xb[e]);
++                for (int j = 0; j < kBf16Groups; ++j) {
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        sacc += wv[j][e]*ggml_cuda_cast<float>(xb[j*kBf16GroupVals + e]);
++                    }
+                 }
+                 acc[t] += sacc;
+             }
+@@ -1350,7 +1362,7 @@ hc_down_up_mix(
+                 inject[t*inj_stride + (row - kRank)] = scale*sum;
+             }
+         }
+-        hc_done(&st->done);
++        hc_done(&st->done, 1u);
+     }
+ 
+     hc_wait(&st->done, kRows);
+@@ -1361,16 +1373,17 @@ hc_down_up_mix(
+         const int kb = b - t*kRankBlocks;
+         const float raw = st->down[t*kRows + kb*32 + lane];
+         const float v   = ggml_cuda_op_silu_single(scale*raw);
+-        lo_bf16[b*32 + lane] = ggml_cuda_cast<nv_bfloat16>(v);
+-        float amax = fabsf(v);
+-        amax = warp_reduce_max<32>(amax);
+-        const float d = amax / 127.0f;
+-        const float inv_d = amax == 0.0f ? 0.0f : 1.0f/d;
+-        const int8_t q = (int8_t) roundf(v*inv_d);
+-        const int sumi = warp_reduce_sum<32>((int) q);
+-        lo_q8[b].qs[lane] = q;
+-        if (lane == 0) {
+-            lo_q8[b].ds = make_half2(d, d*(float) sumi);
++        if (wq8) {
++            float amax = fabsf(v);
++            amax = warp_reduce_max<32>(amax);
++            const float d = amax / 127.0f;
++            const float inv_d = amax == 0.0f ? 0.0f : 1.0f/d;
++            lo_codes[b*32 + lane] = (int8_t) roundf(v*inv_d);
++            if (lane == 0) {
++                lo_sd[b] = __float2half_rn(d);
++            }
++        } else {
++            lo_bf16[b*32 + lane] = ggml_cuda_cast<nv_bfloat16>(v);
+         }
+     }
+     __syncthreads();
+@@ -1385,34 +1398,30 @@ hc_down_up_mix(
+         const int e0 = (wave & 1)*kUpRowsPerWarp;
+         const int ib = (int) unit*kUpCols + e0;
+         if (wq8) {
+-            const int kb0 = lane >> 2;
+-            const int kqs = (lane & 3)*2;
+-            const block_q8_0 * rows = reinterpret_cast<const block_q8_0 *>(w_up) +
+-                (int64_t) (s*kHidden + ib)*kRankBlocks;
+-            int   v0[kUpRowsPerWarp];
+-            int   v1[kUpRowsPerWarp];
++            const int kb0 = lane >> 2;         // one block per four lanes
++            const int kqs = (lane & 3)*8;      // byte offset of this lane's 8 codes
++            const int8_t * wcodes = reinterpret_cast<const int8_t *>(w_up);
++            const int64_t row0 = (int64_t) (s*kHidden + ib)*kRankBlocks;
++            int2  v[kUpRowsPerWarp];
+             float dw[kUpRowsPerWarp];
+ #pragma unroll
+             for (int r = 0; r < kUpRowsPerWarp; ++r) {
+-                const block_q8_0 * wr = rows + (int64_t) r*kRankBlocks + kb0;
+-                v0[r] = get_int_b2(wr->qs, kqs);
+-                v1[r] = get_int_b2(wr->qs, kqs + 1);
+-                dw[r] = (float) wr->d;
++                const int64_t b = row0 + (int64_t) r*kRankBlocks + kb0;
++                v[r] = *reinterpret_cast<const int2 *>(wcodes + b*32 + kqs);
++                dw[r] = __half2float(w_up_sc[b]);
+             }
+-            int   u0[kMaxTokens];
+-            int   u1[kMaxTokens];
++            int2  u[kMaxTokens];
+             float dx[kMaxTokens];
+             for (int t = 0; t < nt; ++t) {
+-                const block_q8_1 * xb = &lo_q8[t*kRankBlocks + kb0];
+-                u0[t] = get_int_b4(xb->qs, kqs);
+-                u1[t] = get_int_b4(xb->qs, kqs + 1);
+-                dx[t] = __low2float(xb->ds);
++                const int64_t b = (int64_t) t*kRankBlocks + kb0;
++                u[t] = *reinterpret_cast<const int2 *>(lo_codes + b*32 + kqs);
++                dx[t] = __half2float(lo_sd[b]);
+             }
+ #pragma unroll
+             for (int r = 0; r < kUpRowsPerWarp; ++r) {
+                 for (int t = 0; t < nt; ++t) {
+-                    int dot = ggml_cuda_dp4a(v0[r], u0[t], 0);
+-                    dot = ggml_cuda_dp4a(v1[r], u1[t], dot);
++                    int dot = ggml_cuda_dp4a(v[r].x, u[t].x, 0);
++                    dot = ggml_cuda_dp4a(v[r].y, u[t].y, dot);
+                     const float val = warp_reduce_sum((dw[r]*dx[t]) * (float) dot);
+                     if (lane == 0) {
+                         gate_s[t][s][e0 + r] = val;
+@@ -1509,17 +1518,14 @@ static state * hc_state() {
+ 
+ // The two phases hand work out through device counters, so every launch block must be
+ // resident: a queued block would reach the reset of the counters after the resident ones
+-// have already retired them. Ask the occupancy API for the resident block count and never
+-// launch more than that; the phase item counts (kRows, kUpUnits) are much larger, so a
+-// bigger grid only shortens the per-block item chain.
++// have already retired them. Inside that cap the grid is sized so both phases run whole
++// rounds: 260 down rows and 256 up units over 120 resident blocks leave a third round with
++// only ~20 blocks busy, which is most of the tail-wave waste (2.17/3 = 72 % occupancy).
++// ceil(260/3) = 87 blocks keeps all three rounds full (99 %), at 72 % of the peak
++// concurrency, which is still far past the point where the loads saturate memory.
+ template <bool wq8>
+-static int hc_grid_blocks() {
+-    static const int nblk = []() -> int {
+-        int want = kUpUnits;
+-        const char * env = getenv("LLAMA_HIP_QWEN4_HC_FUSED_BLOCKS");
+-        if (env && atoi(env) > 0) {
+-            want = atoi(env);
+-        }
++static int hc_grid_blocks(int nt) {
++    static const int resident = []() -> int {
+         int occ = 0;
+         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, hc_down_up_mix<wq8>,
+                     kThreads, 0) != cudaSuccess || occ <= 0) {
+@@ -1534,59 +1540,82 @@ static int hc_grid_blocks() {
+         if (cus <= 0) {
+             cus = 40;
+         }
+-        const int resident = occ*cus;
+-        const int n = want < resident ? want : resident;
+-        GGML_LOG_INFO("%s: fused HC grid = %d blocks (%d resident, %d CUs, %d blocks/CU)\n",
+-                "hc_fused_launch", n, resident, cus, occ);
+-        return n;
++        return occ*cus;
+     }();
+-    return nblk;
++    const int items = kRows > kUpUnits ? kRows : kUpUnits;
++    int rounds = (items + resident - 1)/resident;
++    int n = (items + rounds - 1)/rounds;
++    const char * env = getenv("LLAMA_HIP_QWEN4_HC_FUSED_BLOCKS");
++    if (env && atoi(env) > 0) {
++        n = atoi(env);
++    }
++    if (n > resident) {
++        n = resident;
++    }
++    if (n < nt*kStreams) {
++        n = nt*kStreams;   // every phase-0 (token, stream) block has to be resident
++    }
++    static int logged_nt = -1;
++    if (logged_nt != nt) {
++        logged_nt = nt;
++        GGML_LOG_INFO("%s: fused HC grid = %d blocks for nt=%d (%d resident, %d down rounds, %d up rounds)\n",
++                "hc_fused_launch", n, nt, resident, (kRows + n - 1)/n, (kUpUnits + n - 1)/n);
++    }
++    return n;
+ }
+ 
+ static bool hc_fused_launch(
+         const void * w_down, const void * w_up, bool wq8,
+-        block_q8_1 * xn_q8, void * dst_norm,
++        const void * w_down_sc, const void * w_up_sc,
++        int8_t * xn_codes, __half * xn_sc, void * dst_norm,
+         const float * x, const void * residual, bool res_bf16, const float * gamma,
+-        void * dst_res, const float * gate_inject,
+-        float * inject, float * mixed, int64_t inj_stride, int nt, float scale,
++        void * dst_res, const float * gate_inject, int64_t gate_stride,
++        float * inject, int64_t inj_stride, float * mixed, int nt, float scale,
+         float gate_in, float gate_out, float eps, cudaStream_t stream) {
+     state * st = hc_state();
+-    int nblk = wq8 ? hc_grid_blocks<true>() : hc_grid_blocks<false>();
++    int nblk = wq8 ? hc_grid_blocks<true>(nt) : hc_grid_blocks<false>(nt);
+     if (st == nullptr || nblk <= 0) {
+         return false;
+     }
+-    // every phase-0 (token, stream) block has to be resident for its arrival spin
+-    if (nblk < nt*kStreams) {
+-        nblk = nt*kStreams;
+-    }
+     if (wq8) {
+         hc_down_up_mix<true><<<nblk, kThreads, 0, stream>>>(
+-                w_down, w_up, xn_q8, dst_norm, x, residual, res_bf16, gamma, dst_res,
+-                gate_inject, inject, mixed, inj_stride, nt, scale, gate_in, gate_out, eps, st);
++                w_down, w_up, (const __half *) w_down_sc, (const __half *) w_up_sc,
++                xn_codes, xn_sc, dst_norm, x, residual, res_bf16, gamma, dst_res,
++                gate_inject, gate_stride, inject, inj_stride, mixed, nt, scale,
++                gate_in, gate_out, eps, st);
+     } else {
+         hc_down_up_mix<false><<<nblk, kThreads, 0, stream>>>(
+-                w_down, w_up, xn_q8, dst_norm, x, residual, res_bf16, gamma, dst_res,
+-                gate_inject, inject, mixed, inj_stride, nt, scale, gate_in, gate_out, eps, st);
++                w_down, w_up, nullptr, nullptr,
++                xn_codes, xn_sc, dst_norm, x, residual, res_bf16, gamma, dst_res,
++                gate_inject, gate_stride, inject, inj_stride, mixed, nt, scale,
++                gate_in, gate_out, eps, st);
+     }
+     return cudaGetLastError() == cudaSuccess;
+ }
+ 
+ } // namespace qwen4_hc_fused
+ 
+-// Scratch for the quantized down activation; reused across modules (the graph runs the
+-// post+norm launch before the down/up launch on the same stream).
+-static block_q8_1 * qwen4_hc_xn_q8_scratch() {
+-    static block_q8_1 * ptr = nullptr;
+-    if (ptr == nullptr) {
++// Scratch for the quantized down activation (aligned codes + f16 scales); reused across
++// modules (the graph runs the post+norm launch before the down/up launch on the same stream).
++struct hc_xn_scratch {
++    int8_t * codes  = nullptr;
++    __half * scales = nullptr;
++};
++
++static hc_xn_scratch qwen4_hc_xn_q8_scratch() {
++    static hc_xn_scratch s;
++    if (s.codes == nullptr) {
++        const size_t nblocks = (size_t) qwen4_hc_fused::kMaxTokens * qwen4_hc_fused::kStreams *
++            qwen4_hc_fused::kHidden / QK8_0;
++        const size_t bytes = nblocks*32 + nblocks*sizeof(__half);
+         void * p = nullptr;
+-        const size_t bytes = (size_t) qwen4_hc_fused::kMaxTokens * qwen4_hc_fused::kStreams *
+-            qwen4_hc_fused::kHidden / QK8_1 * sizeof(block_q8_1);
+         if (cudaMalloc(&p, bytes) != cudaSuccess) {
+-            return nullptr;
++            return {};
+         }
+-        ptr = static_cast<block_q8_1 *>(p);
++        s.codes  = static_cast<int8_t *>(p);
++        s.scales = reinterpret_cast<__half *>(s.codes + nblocks*32);
+     }
+-    return ptr;
++    return s;
+ }
+ 
+ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+@@ -1617,14 +1646,15 @@ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+             "(combine+norm+q8 / down+silu+q8+up+mix, 1 launch per HC module)\n", __func__), true);
+     GGML_UNUSED(logged);
+ 
+-    block_q8_1 * xn_q8 = qwen4_hc_xn_q8_scratch();
+-    if (xn_q8 == nullptr) {
++    const hc_xn_scratch xn = qwen4_hc_xn_q8_scratch();
++    if (xn.codes == nullptr) {
+         return false;
+     }
+ 
+-    void * shadow_down = ggml_cuda_qwen4_hc_q8_shadow(w_down);
+-    void * shadow_up   = ggml_cuda_qwen4_hc_q8_shadow(w_up);
+-    const bool wq8 = shadow_down != nullptr && shadow_up != nullptr;
++    const ggml_qwen4_hc_q8_shadow * shadow_down = ggml_cuda_qwen4_hc_q8_shadow(w_down);
++    const ggml_qwen4_hc_q8_shadow * shadow_up   = ggml_cuda_qwen4_hc_q8_shadow(w_up);
++    const bool wq8 = shadow_down != nullptr && shadow_up != nullptr &&
++        shadow_down->codes != nullptr && shadow_up->codes != nullptr;
+     if (!wq8 && (w_down->type != GGML_TYPE_BF16 || w_up->type != GGML_TYPE_BF16)) {
+         return false;
+     }
+@@ -1632,14 +1662,22 @@ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+     float eps = 0.0f;
+     memcpy(&eps, norm->op_params, sizeof(float));
+     const float down_s = ggml_get_op_params_f32(down_scale, 0);
+-    const int64_t inj_stride = inject->nb[1] / sizeof(float);
++    // The sigmoid gate input and the merged down output are different tensors with different
++    // row strides: inject is [kStreams, nt] (stride 4 floats) while the output lives in
++    // down_scale->data + kRank with down_scale's [kRows, nt] stride (260). Using one stride for
++    // both wrote tokens t >= 1 into the wrong rows of down_scale.
++    const int64_t gate_stride = inject->nb[1] / sizeof(float);
++    const int64_t inj_stride  = down_scale->nb[1] / sizeof(float);
+ 
+     float * inject_out = (float *) down_scale->data + kRank;
+-    if (!hc_fused_launch(wq8 ? shadow_down : w_down->data, wq8 ? shadow_up : w_up->data, wq8,
+-                xn_q8, norm->data, (const float *) x->data, resid->data,
++    if (!hc_fused_launch(wq8 ? shadow_down->codes : w_down->data,
++                wq8 ? shadow_up->codes : w_up->data, wq8,
++                wq8 ? shadow_down->scales : nullptr, wq8 ? shadow_up->scales : nullptr,
++                xn.codes, xn.scales, norm->data, (const float *) x->data, resid->data,
+                 resid->type == GGML_TYPE_BF16, (const float *) gamma->data,
+-                post->data, (const float *) inject->data, inject_out, (float *) mix->data,
+-                inj_stride, (int) nt, down_s, 1.0f, gate_out, eps, ctx.stream())) {
++                post->data, (const float *) inject->data, gate_stride,
++                inject_out, inj_stride, (float *) mix->data,
++                (int) nt, down_s, 1.0f, gate_out, eps, ctx.stream())) {
+         return false;
+     }
+     return true;
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index bd7c97c..f334708 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -32,13 +32,26 @@ constexpr int kUpCols      = 8;                        // up/mix item: hidden co
+ constexpr int kUpRowsPerWarp = 4;                      // up rows (columns) one warp handles
+ constexpr int kUpUnits     = kHidden / kUpCols;        // up/mix items per token
+ constexpr int kDownSplit   = kThreads / 32;            // waves sharing one down row (K split)
++constexpr int kDownSliceBlocks = kDimBlocks / kDownSplit;              // 32 q8 blocks per wave
++constexpr int kDownSliceGroups = kDownSliceBlocks / 16;                // 16 blocks / 16B lane load
+ constexpr int kMaxTokens   = 8;
+ constexpr int kWaves       = kThreads / 32;
+ constexpr int kHidden4     = kHidden / 4;
+ 
+ }
+ 
+-void * ggml_cuda_qwen4_hc_q8_shadow(const ggml_tensor * w);
++// Aligned Q8_0 shadow: 32 int8 codes per block with the f16 scales in a separate array, so
++// every 16-value group is a 16-byte aligned load (the 34-byte block_q8_0 layout forced
++// 2-byte loads through get_int_b2). `legacy` is the stock block_q8_0 copy the generic MMVQ
++// substitution needs; it is built by default so that path keeps working, and
++// LLAMA_HIP_QWEN4_HC_Q8_LEGACY=0 drops it (~347 MiB) when only the fused chain is used.
++struct ggml_qwen4_hc_q8_shadow {
++    void    * codes  = nullptr;
++    void    * scales = nullptr;
++    int64_t   nblocks = 0;
++    void    * legacy = nullptr;
++};
++const ggml_qwen4_hc_q8_shadow * ggml_cuda_qwen4_hc_q8_shadow(const ggml_tensor * w);
+ bool ggml_cuda_op_qwen4_hc_decode_fused(ggml_backend_cuda_context & ctx,
+         ggml_tensor * post, ggml_tensor * norm, const ggml_tensor * gamma,
+         ggml_tensor * mix, const ggml_tensor * inject, ggml_tensor * down_scale,
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 6f480ee..c7824a4 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2590,13 +2590,16 @@ static bool ggml_cuda_match_qwen4_hc_decode(const ggml_cgraph * cgraph, int i, i
+     if (!enabled) {
+         return false;
+     }
+-    // The MTP verify graph runs the HC modules with 2-4 columns. The up phase reuses one
+-    // weight load across the columns, so it can cover that graph too, but the multi-token
+-    // numerics are not yet equivalent to the per-op path (b3 PPL +4.8 %) and the speed win
+-    // is prompt-dependent, so it stays opt-in behind LLAMA_HIP_QWEN4_HC_FUSED_MTP=1.
++    // The MTP verify graph runs the HC modules with 2-4 columns; the up phase reuses one weight
++    // load across the columns. This used to be opt-in because the multi-token path was not
++    // numerically equivalent to the per-op graph (b3 PPL +4.8 %, KLD 0.036 vs 0.017 at nt=1):
++    // the merged down projection published its inject rows with the gate input's row stride
++    // instead of down_scale's, corrupting every column but the first. With that stride fixed the
++    // nt=3 KLD is 0.0207 (nt=1: 0.019) and the fusion wins on all three bench prompts, so it is
++    // on by default; LLAMA_HIP_QWEN4_HC_FUSED_MTP=0 reverts to the per-op verify graph.
+     static const bool mtp_enabled = []() {
+         const char * env = getenv("LLAMA_HIP_QWEN4_HC_FUSED_MTP");
+-        return env != nullptr && env[0] == '1';
++        return !(env && env[0] == '0');  // default on, =0 disables
+     }();
+     const auto & info = ggml_cuda_info().devices[device];
+     if (info.cc != GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7ec07d6..61c77ab 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1490,8 +1490,20 @@ static bool ggml_cuda_qwen4_dense_shadow_gemm(ggml_backend_cuda_context & ctx, c
+ // about a quarter of the per-token decode weight traffic. A Q8_0 shadow halves that read.
+ // The shadow is a standalone cudaMalloc allocation on purpose: side buffers allocated through
+ // the weight buffer type once overlapped the model arena and faulted.
+-static std::unordered_map<const void *, void *> & ggml_backend_cuda_qwen4_hc_q8_shadows() {
+-    static std::unordered_map<const void *, void *> shadows;
++// The shadow carries two layouts of the same codes: the aligned one (codes + f16 scales, 16-byte
++// loads) that the fused HC chain reads, and optionally the stock 34-byte block_q8_0 copy that
++// the generic MMVQ substitution needs. LLAMA_HIP_QWEN4_HC_Q8_LEGACY=0 drops the second copy
++// (~347 MiB) when the fused chain covers every decode batch.
++static bool ggml_backend_cuda_qwen4_hc_q8_legacy() {
++    static const bool legacy = []() {
++        const char * env = getenv("LLAMA_HIP_QWEN4_HC_Q8_LEGACY");
++        return env == nullptr || env[0] == '1';
++    }();
++    return legacy;
++}
++
++static std::unordered_map<const void *, ggml_qwen4_hc_q8_shadow> & ggml_backend_cuda_qwen4_hc_q8_shadows() {
++    static std::unordered_map<const void *, ggml_qwen4_hc_q8_shadow> shadows;
+     return shadows;
+ }
+ 
+@@ -1523,32 +1535,45 @@ static size_t ggml_backend_cuda_qwen4_hc_q8_prepare(const ggml_tensor * w) {
+     if (shadows.count(w->data)) {
+         return 0;
+     }
+-    const size_t bytes = ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) * w->ne[1];
++    const int64_t nblocks = ggml_nelements(w) / QK8_0;
++    const size_t codes_bytes = (size_t) nblocks*QK8_0;
++    const size_t scales_bytes = (size_t) nblocks*sizeof(ggml_fp16_t);
++    const size_t legacy_bytes = ggml_row_size(GGML_TYPE_Q8_0, w->ne[0]) * w->ne[1];
++    const bool legacy = ggml_backend_cuda_qwen4_hc_q8_legacy();
++    const size_t bytes = codes_bytes + scales_bytes + (legacy ? legacy_bytes : 0);
+     ggml_cuda_set_device(ctx->device);
+     void * data = nullptr;
+     if (cudaMalloc(&data, bytes) != cudaSuccess) {
+         GGML_LOG_WARN("%s: %s: Q8_0 shadow allocation failed\n", __func__, w->name);
+         return 0;
+     }
++    ggml_qwen4_hc_q8_shadow sh;
++    sh.codes   = data;
++    sh.scales  = (void *) ((char *) data + codes_bytes);
++    sh.nblocks = nblocks;
++    sh.legacy  = legacy ? (void *) ((char *) data + codes_bytes + scales_bytes) : nullptr;
+     const auto stream = cudaStreamPerThread;
+-    ggml_cuda_qwen4_pack_q8_0_bf16(w->data, data, ggml_nelements(w), stream);
++    ggml_cuda_qwen4_pack_q8a_bf16(w->data, sh.codes, sh.scales, ggml_nelements(w), stream);
++    if (legacy) {
++        ggml_cuda_qwen4_pack_q8_0_bf16(w->data, sh.legacy, ggml_nelements(w), stream);
++    }
+     if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
+         GGML_LOG_WARN("%s: %s: Q8_0 shadow conversion failed\n", __func__, w->name);
+         (void) cudaFree(data);
+         return 0;
+     }
+-    shadows.emplace(w->data, data);
++    shadows.emplace(w->data, sh);
+     return bytes;
+ }
+ 
+ // Look up the Q8_0 decode shadow of a Qwen4 HC projection (LLAMA_HIP_QWEN4_HC_FUSED).
+-void * ggml_cuda_qwen4_hc_q8_shadow(const ggml_tensor * w) {
++const ggml_qwen4_hc_q8_shadow * ggml_cuda_qwen4_hc_q8_shadow(const ggml_tensor * w) {
+     if (!w) {
+         return nullptr;
+     }
+     const auto & shadows = ggml_backend_cuda_qwen4_hc_q8_shadows();
+     const auto it = shadows.find(w->data);
+-    return it == shadows.end() ? nullptr : it->second;
++    return it == shadows.end() ? nullptr : &it->second;
+ }
+ 
+ // decode-only: the prefill GEMMs keep the bf16 weights (the fused HC-up WMMA kernel and the
+@@ -1570,12 +1595,12 @@ static bool ggml_cuda_qwen4_hc_q8_substitute(const ggml_tensor * src0, const ggm
+     }
+     const auto & shadows = ggml_backend_cuda_qwen4_hc_q8_shadows();
+     const auto it = shadows.find(src0->data);
+-    if (it == shadows.end()) {
+-        return false;
++    if (it == shadows.end() || it->second.legacy == nullptr) {
++        return false;   // no stock layout: fall back to the bf16 MUL_MAT
+     }
+     *out = *src0;
+     out->type  = GGML_TYPE_Q8_0;
+-    out->data  = it->second;
++    out->data  = it->second.legacy;
+     out->nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+     out->nb[1] = ggml_row_size(GGML_TYPE_Q8_0, src0->ne[0]);
+     out->nb[2] = out->nb[1]*src0->ne[1];
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cu b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+index f2965ea..bc43f34 100644
+--- a/ggml/src/ggml-cuda/qwen4-attn-proj.cu
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cu
+@@ -496,6 +496,39 @@ void ggml_cuda_qwen4_pack_q8_0_bf16(const void * src, void * dst, int64_t nelem,
+             static_cast<const nv_bfloat16 *>(src), static_cast<std::uint8_t *>(dst), nblocks);
+ }
+ 
++// BF16 -> aligned Q8_0 block: the 32 int8 codes land in a 32-byte contiguous slot and the f16
++// scale in a separate array, so a lane can read 8 or 16 codes in one aligned load instead of
++// two 16-bit halves of a 34-byte block_q8_0. Quantization math is identical to the packer
++// above (same amax, same roundf), so the numerics do not move.
++__global__ void qwen4_pack_q8a_bf16_kernel(const nv_bfloat16 * __restrict__ src,
++                                           std::int8_t * __restrict__ codes,
++                                           __half * __restrict__ scales, long long nblocks) {
++    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (b >= nblocks) {
++        return;
++    }
++    const nv_bfloat16 * x = src + b * 32;
++    float amax = 0.0F;
++    for (int i = 0; i < 32; ++i) {
++        amax = fmaxf(amax, fabsf(__bfloat162float(x[i])));
++    }
++    const float d  = amax / 127.0F;
++    const float id = d != 0.0F ? 1.0F / d : 0.0F;
++    std::int8_t * out = codes + b * 32;
++    for (int i = 0; i < 32; ++i) {
++        out[i] = (std::int8_t) roundf(__bfloat162float(x[i]) * id);
++    }
++    scales[b] = __float2half_rn(d);
++}
++void ggml_cuda_qwen4_pack_q8a_bf16(const void * src, void * codes, void * scales, int64_t nelem, cudaStream_t stream) {
++    const long long nblocks = nelem / 32;
++    const int threads = 256;
++    const long long blocks = (nblocks + threads - 1) / threads;
++    qwen4_pack_q8a_bf16_kernel<<<(unsigned) blocks, threads, 0, stream>>>(
++            static_cast<const nv_bfloat16 *>(src), static_cast<std::int8_t *>(codes),
++            static_cast<__half *>(scales), nblocks);
++}
++
+ void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t nelem, cudaStream_t stream) {
+     const long long nblocks = nelem / 32;
+     const int threads = 256;
+diff --git a/ggml/src/ggml-cuda/qwen4-attn-proj.cuh b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+index 86c12d5..c7258c7 100644
+--- a/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
++++ b/ggml/src/ggml-cuda/qwen4-attn-proj.cuh
+@@ -31,3 +31,6 @@ void ggml_cuda_qwen4_attn_proj_pack_q8_0(const void * src, void * dst, int64_t n
+ 
+ // BF16 -> block_q8_0, used for the Qwen4 HC weight shadows (LLAMA_HIP_QWEN4_HC_Q8)
+ void ggml_cuda_qwen4_pack_q8_0_bf16(const void * src, void * dst, int64_t nelem, cudaStream_t stream);
++
++// BF16 -> aligned Q8_0 codes (32 B per block) + separate f16 scales, used by the fused HC chain
++void ggml_cuda_qwen4_pack_q8a_bf16(const void * src, void * codes, void * scales, int64_t nelem, cudaStream_t stream);
+-- 
+2.43.0
+

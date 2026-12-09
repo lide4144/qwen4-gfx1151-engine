@@ -1,0 +1,1748 @@
+From 4f2bfb74248027b193eeed2f1286e51766da34e8 Mon Sep 17 00:00:00 2001
+From: lide <lide@local>
+Date: Sun, 6 Dec 2026 14:52:13 -0800
+Subject: [PATCH 20/42] ggml-cuda: QSA sparse FlashAttention kernel (pp32K
+ +18%, 64K +42%, 128K +91%; PPL within 0.1%, quality gate 31/32)
+
+---
+ docs/qsa-phase2b-report.md           | 160 +++++++++++
+ ggml/include/ggml.h                  |  26 ++
+ ggml/src/ggml-backend-meta.cpp       |   3 +-
+ ggml/src/ggml-cpu/ggml-cpu.c         |   5 +
+ ggml/src/ggml-cpu/ops.cpp            | 153 ++++++++++
+ ggml/src/ggml-cpu/ops.h              |   1 +
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh |  38 +--
+ ggml/src/ggml-cuda/fattn-qsa.cu      | 196 +++++++++++++
+ ggml/src/ggml-cuda/fattn-qsa.cuh     |   3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu      |  13 +
+ ggml/src/ggml.c                      |  50 +++-
+ src/llama-context.cpp                |  10 +
+ src/llama-cparams.h                  |   1 +
+ src/llama-graph.cpp                  |  34 ++-
+ src/llama-graph.h                    |   4 +-
+ src/models/models.h                  |   5 +-
+ src/models/qwen4exp.cpp              |  46 +++-
+ tests/CMakeLists.txt                 |   1 +
+ tests/test-backend-ops.cpp           | 127 +++++++++
+ tests/test-qsa-fa.cpp                | 398 +++++++++++++++++++++++++++
+ 20 files changed, 1227 insertions(+), 47 deletions(-)
+ create mode 100644 docs/qsa-phase2b-report.md
+ create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cu
+ create mode 100644 ggml/src/ggml-cuda/fattn-qsa.cuh
+ create mode 100644 tests/test-qsa-fa.cpp
+
+diff --git a/docs/qsa-phase2b-report.md b/docs/qsa-phase2b-report.md
+new file mode 100644
+index 0000000..0563f95
+--- /dev/null
++++ b/docs/qsa-phase2b-report.md
+@@ -0,0 +1,160 @@
++# QSA Phase 2b — sparse FlashAttention kernel (GGML_OP_FLASH_ATTN_EXT_QSA)
++
++Status: implemented and validated on the gfx1151 box (`lide@100.85.52.102`). Changes are **uncommitted**.
++Phase 2b consumes the Phase 2a union (`GGML_OP_QSA_UNION`) and replaces the dense
++`[n_kv, n_tokens]` mask + dense `flash_attn_ext` with a sparse attention over the union only.
++The Phase 2a design note assumed `head_dim = 128`; the Qwen4-35B-A3B model on this box has
++`head_dim = 256` (`q/k/v` ne0 = 256, 16 query heads / 2 KV heads). The kernel is instantiated for
++`DKQ = DV = 256`, `ncols1 = 4` queries x `ncols2 = 8` query heads.
++
++## 1. What landed
++
++| file | change |
++|---|---|
++| `ggml/include/ggml.h` | `GGML_OP_FLASH_ATTN_EXT_QSA` enum + `ggml_flash_attn_ext_qsa()` |
++| `ggml/src/ggml.c` | op name/symbol, constructor (`scale`, `kpool`, `u_max`, `tile_q`, `n_kv` in op params) |
++| `ggml/src/ggml-cpu/ops.cpp/.h` | CPU reference: gathers the selected cells of each query from the union + qmask + tails and runs F32 online-softmax attention |
++| `ggml/src/ggml-cpu/ggml-cpu.c` | dispatch, `n_tasks = n_threads` |
++| `ggml/src/ggml-cuda/fattn-qsa.cu/.cuh` | **new**: union → compact row list + compact mask expansion kernel, then the tuned MMA FA tile with K/V row indirection |
++| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` | `use_kv_rows` template parameter: K/V gathered through a row list (`KV_indirection`), mask read compactly |
++| `ggml/src/ggml-cuda/ggml-cuda.cu` | include, dispatch, `supports_op` (gfx1151, f16 K/V, D=256, gqa 8, single stream) |
++| `ggml/src/ggml-backend-meta.cpp` | meta-backend split rule (scalar, like `QSA_UNION`) |
++| `src/llama-cparams.h`, `src/llama-context.cpp` | `LLAMA_QWEN4_QSA_SPARSE` (default off) |
++| `src/llama-graph.h/.cpp` | `build_attn_mha(..., qsa, qsa_pools)`: the dense-mask-free branch |
++| `src/models/models.h`, `src/models/qwen4exp.cpp` | `build_qsa_sel` returns the union and skips the dense mask; `build_attn_qsa` branches on it |
++| `tests/test-backend-ops.cpp` | `test_flash_attn_ext_qsa` (5 cases, CPU vs ROCm) |
++| **new** `tests/test-qsa-fa.cpp` | dense-mask FA vs sparse FA on the same selected cells (same graph, CUDA) |
++| `tests/CMakeLists.txt` | `test-qsa-fa` target |
++
++## 2. Op layout / kernel design
++
++```
++ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, scale)
++  q      [D, n_tokens, n_head, 1]      f32   (ggml_flash_attn_ext layout)
++  k      [D, n_kv, n_head_kv, 1]       f16
++  v      [D, n_kv, n_head_kv, 1]       f16
++  qsa    [words, n_tokens/4]           i32   QSA_UNION output (Phase 2a)
++  pools  [kpool, n_pool]               i32   member cells of each pool
++  res    [D, n_head, n_tokens, 1]      f32   like ggml_flash_attn_ext
++```
++
++Per call the CUDA host function:
++
++1. **expands the union on the device** (`qsa_expand_kernel`, one block per 4-query tile) into
++   - `rows[cols, n_tile]` i32: the union cells (`pool_idxs` of each live union pool) followed by
++     the `4 x (kpool-1)` tail cells; `-1` for dead / padded slots,
++   - `mask[cols, 4, 1, n_tile]` f16: `0` for the cells of a query's own picks and its own tails,
++     `-inf` otherwise. This is the per-query qmask, materialised as a compact mask at
++     `n_cols = pad(u_max*kpool + 4*(kpool-1), 256)` = 8448 columns for Qwen4, i.e. ~13 % of the
++     64K dense mask and ~6 % at 128K, independent of the context length.
++2. reads block = 4 queries x 8 query heads (one KV head) over the same row list, and calls the
++   existing tuned gfx1151 MMA FlashAttention tile through **K/V row indirection**
++   (`flash_attn_ext_f16<256, 256, 4, 8, ..., use_kv_rows=true>`), with the compact mask. The
++   per-tile list length is discovered by the existing mask scan (`scan_mask`/`KV_max`, 256-column
++   granularity), so padded union slots are skipped without a host sync.
++
++Numerics: the same F32 online softmax, the same KQ scale, the same f16 K/V and the same f16
++PV accumulators as the dense path. The only difference from dense is the order of the selected
++cells (union pool order + tails last instead of ascending cache order), which changes f16
++accumulator rounding by a few 1e-4 on the output.
++
++When the env gate is off, the graph is built exactly as at HEAD (dense mask, no union node), so
++env-off behaviour is unchanged. The dense `build_attn_mha` path is untouched.
++
++## 3. Gate (`LLAMA_QWEN4_QSA_SPARSE=1`, default off)
++
++Sparse is used only when all of: `flash_attn` on, K/V cache not quantized, `n_kv >= 8192`,
++`n_tokens >= 4` and `n_tokens % 4 == 0`. The CUDA op itself is gated to gfx1151, f16 K/V,
++`head_dim 256`, `gqa == 8`, single stream; other devices fall back to the CPU reference.
++Decode (`n_tokens = 1`) and short contexts stay dense. The Phase 2a side node
++(`LLAMA_QWEN4_QSA_UNION=1`) is not built when sparse is active, so there is no 7-8 % side-node cost.
++
++## 4. Parity / quality
++
++Unit tests (after the final build):
++
++```
++test-backend-ops -o FLASH_ATTN_EXT_QSA            5/5 OK (CPU vs ROCm)
++test-qsa-fa                                      max|d| 5.9e-04  rel-L2 2.4e-03  PARITY OK
++test-qsa-fa --shuffle                            max|d| 6.6e-04  rel-L2 2.4e-03  PARITY OK
++test-qsa-fa --dead-query                         PARITY OK (all-masked row -> 0)
++test-qsa-fa n_kv=32768 u_max=1024                max|d| 7.1e-04  rel-L2 3.1e-03  PARITY OK
++test-qsa-fa n_kv=65536 u_max=2048                max|d| 4.7e-04  rel-L2 3.8e-03  PARITY OK
++test-qsa-union --selftest --backend both         selftest OK (no Phase 2a regression)
++```
++
++`test-qsa-fa` builds the dense `[n_kv, n_tokens]` mask from the same picks and compares it with
++the sparse op in one graph on the GPU: max|d| < 2e-3 for every case, 0 outliers > 2e-3.
++The rel-L2 of 2-4e-3 comes from the f16 PV accumulator order (the f16 accumulator is part of
++the existing MMA kernel; the dense path has the same precision).
++
++PPL, `llama-perplexity -c 16384 --chunks 8 -fa on`, f16 KV, same binary env off/on:
++
++| corpus | sparse off | sparse on | delta |
++|---|---:|---:|---:|
++| WikiText-2 (en) | 5.7774 ± 0.05515 | 5.7748 ± 0.05517 | **-0.045 %** |
++| zh (zh.wikipedia article set) | 12.0689 ± 0.15545 | 12.0768 ± 0.15565 | **+0.065 %** |
++
++Both are inside the 0.1 % bar. Note the 8192 gate: at `-c 16384` the sparse path runs for the
++second half of every window; a 2048-token PPL run would never trigger it.
++
++32-case quality gate (`quality/run_quality.py`, server at `-c 131072`, f16 KV, sparse on):
++
++```
++tools 12/12  json 7/8  code 8/8  needle 4/4  ->  31/32 (96.9 %)
++needle: 8192 OK (5.8 s), 32768 OK (20.8 s), 65536 OK (40.2 s), 131072 OK (81.6 s)
++```
++
++The single failure is `json/string_array`, the same knife-edge case that fails at HEAD.
++
++Greedy parity: dense is deterministic across runs (verified), but sparse vs dense generation at a
++~10.5 K-token prompt diverges after ~35 generated tokens (`--temp 0 --seed 1234`); the first
++tokens and the semantics match. This is the 1e-4..1e-3 logit difference flipping a near-tie, not a
++selection error (PPL and the 32-case gate are unaffected). Bit-identical greedy would need the
++cells summed in dense order (sorted union + tails merged) or an f32 PV accumulator in the sparse
++variant; both are follow-ups.
++
++## 5. Performance (prefill)
++
++Counterbalanced ABBA, 2 rounds, pristine `e56f110` worktree (`../llama-pristine-e56f110`) vs this tree
++with `LLAMA_QWEN4_QSA_SPARSE=1`, one GPU job at a time,
++`-p 8192,16384,32768,65536,131072 -n 0 -r 1 -ngl 999 -t 8 -b 4096 -ub 1024 -fa on`, f16 KV,
++GPU edge 41-67 C (bar: < 92 C).
++
++| pp | pristine e56f110 (tok/s, median) | sparse (tok/s, median) | delta | target |
++|---:|---:|---:|---:|---:|
++| 8192 | 1497.6 | 1487.6 | -0.7 % | — |
++| 16384 | 1335.8 | 1391.6 | **+4.2 %** | — |
++| 32768 | 1105.9 | 1305.4 | **+18.1 %** | +15..25 % |
++| 65536 | 848.7 | 1207.4 | **+42.3 %** | +50..70 % |
++| 131072 | 587.3 | 1123.7 | **+91.3 %** | +80..120 % |
++
++Raw runs (A=pristine, B=sparse): 8192 1518/1477 vs 1482/1493; 16384 1336/1336 vs 1394/1389;
++32768 1134/1078 vs 1321/1290; 65536 852/845 vs 1195/1220; 131072 601/573 vs 1109/1139.
++Caveat: the box was not fully idle — a resident `loom-serve` and an external `hf download` were
++running; the counterbalanced order and medians are reported as measured.
++
++Crossover: sparse loses slightly at 8K (union ~dense there, plus the expansion pass) and wins from
++~12-16K; the win grows with context as the union/dense ratio falls (Phase 2a: 15.3 % @32K,
++8.3 % @64K at the last ubatch).
++
++Why 64K misses the target: the kernel processes each tile's union list at a per-cell cost ~1.3-1.5x
++the dense tile (indirect cp_async row loads, compact mask traffic and a 4-query-only tile), so the
++effective saving is below the work ratio. The observed deltas correspond to ~70 % of the ideal
++work-ratio speedup at 64K and ~85 % at 128K. 64K is the point where the dense FA share (48 %) and
++the union ratio (8-15 %) would need near-dense per-cell efficiency to reach +50-70 %.
++
++## 6. Remaining work
++
++- Close the 64K gap: per-cell efficiency of the indirect tile (larger `ncols1` is not possible with
++  4-query unions; consider a wider union over 8/16 queries with a bigger mask), avoid materialising
++  the compact mask (apply qmask in-kernel), tune `nbatch_fa`/pipeline for the gathered loads.
++- Bit-identical greedy: sort the union cells and merge the tails in dense order, or use f32 PV
++  accumulation in the sparse variant.
++- Multi-stream prefill (`k->ne[3] > 1`) and sparse decode tiling.
++- Quantized / BF16 K/V (reuse the dequantize helpers; the dense fallback stays).
++- The CPU reference is a correctness reference only (scalar, no SIMD); a non-gfx1151 device running
++  with the env on would be extremely slow — the graph gate should also check the device in a
++  follow-up (the CUDA `supports_op` currently sends it to the CPU backend).
++- 8K/16K could skip the union node entirely (context threshold is currently 8192 and sparse already
++  loses at 8K); tune the gate to `n_kv >= 12K`.
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 8cbbcea..f94d39f 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -398,6 +398,7 @@ extern "C" {
+         GGML_OP_FILL,
+ 
+         GGML_OP_FLASH_ATTN_EXT,
++        GGML_OP_FLASH_ATTN_EXT_QSA,
+         GGML_OP_FLASH_ATTN_BACK,
+         GGML_OP_SSM_CONV,
+         GGML_OP_SSM_SCAN,
+@@ -2322,6 +2323,31 @@ extern "C" {
+             float                 max_bias,
+             float                 logit_softcap);
+ 
++    // sparse QSA FlashAttention, the consumer of ggml_qsa_union (Phase 2b)
++    //
++    // A block is one 4-query tile x one KV head: it reads the union of the tile's live pool picks
++    // and applies the per-query qmask, so only the selected cells are touched. This is numerically
++    // the dense-mask FlashAttention over the same selected cells, with no dense [n_kv, n_tokens] mask.
++    //
++    // q:     [n_embd_k, n_tokens, n_head,    1] f32  (the ggml_flash_attn_ext layout, after the permute)
++    // k:     [n_embd_k, n_kv,     n_head_kv, 1] f16, or f16 view (the KV cache)
++    // v:     [n_embd_v, n_kv,     n_head_kv, 1] f16
++    // qsa:   [GGML_QSA_UNION_WORDS(u_max, 4, kpool), n_tokens/4] i32, the QSA union output
++    // pools: [kpool,   n_pool] i32, the member cells of each pool
++    //
++    // res:   [n_embd_v, n_head, n_tokens, 1] f32, like ggml_flash_attn_ext
++    //
++    // The op requires n_tokens % 4 == 0, a single KV stream, f16 K/V and gqa_ratio == 8.
++    // Unsupported setups must fall back to ggml_flash_attn_ext with a dense mask in the graph builder.
++    GGML_API struct ggml_tensor * ggml_flash_attn_ext_qsa(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * qsa,
++            struct ggml_tensor  * pools,
++            float                 scale);
++
+     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
+             const struct ggml_tensor * a);
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index b3c1685..20fa79d 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -1192,7 +1192,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_DSV4_HC_PRE:
+             case GGML_OP_DSV4_HC_POST:
+             case GGML_OP_TOP_K_MASK:
+-            case GGML_OP_QSA_UNION: {
++            case GGML_OP_QSA_UNION:
++            case GGML_OP_FLASH_ATTN_EXT_QSA: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
+             case GGML_OP_UNARY: {
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index c6a3a74..2e6beaa 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2393,6 +2393,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_qsa_union(params, tensor);
+             } break;
++        case GGML_OP_FLASH_ATTN_EXT_QSA:
++            {
++                ggml_compute_forward_flash_attn_ext_qsa(params, tensor);
++            } break;
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2577,6 +2581,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+         case GGML_OP_DSV4_HC_POST:
+         case GGML_OP_TOP_K_MASK:
+         case GGML_OP_QSA_UNION:
++        case GGML_OP_FLASH_ATTN_EXT_QSA:
+             {
+                 n_tasks = n_threads;
+             } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 922e528..17cf437 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11952,6 +11952,159 @@ void ggml_compute_forward_top_k_mask(
+     }
+ }
+ 
++
++// ggml_compute_forward_flash_attn_ext_qsa
++
++static void ggml_compute_forward_flash_attn_ext_qsa_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * qsa   = dst->src[3];
++    const ggml_tensor * pools = dst->src[4];
++
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
++    GGML_ASSERT(v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_F32);
++    GGML_ASSERT(q->ne[3] == 1);
++
++    const int64_t DKQ  = q->ne[0];
++    const int64_t T    = q->ne[1];
++    const int64_t H    = q->ne[2];
++    const int64_t Hkv  = k->ne[2];
++    const int64_t n_kv = k->ne[1];
++
++    const int64_t tile_q = ggml_get_op_params_i32(dst, 3);
++    const int64_t u_max  = ggml_get_op_params_i32(dst, 2);
++    const int64_t kpool  = ggml_get_op_params_i32(dst, 1);
++
++    GGML_ASSERT(ggml_get_op_params_i32(dst, 4) == n_kv);
++    GGML_ASSERT(tile_q == 4 && T % tile_q == 0);
++    GGML_ASSERT(H % Hkv == 0);
++    GGML_ASSERT(pools->ne[0] == kpool);
++
++    const int64_t n_words = (u_max + 31)/32;
++    const int64_t n_tail  = kpool - 1;
++    const int64_t n_tile  = qsa->ne[1];
++    const int64_t n_pool  = pools->ne[1];
++    GGML_ASSERT(n_tile*tile_q == T);
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(float));
++
++    auto load = [](const ggml_tensor * t, const char * p) -> float {
++        if (t->type == GGML_TYPE_F16) {
++            return ggml_fp16_to_fp32(*(const ggml_fp16_t *) p);
++        }
++        return *(const float *) p;
++    };
++
++    std::vector<int32_t> cells;
++    std::vector<float>   qv(DKQ);
++    std::vector<float>   acc(DKQ);
++
++    const int64_t gqa = H / Hkv;
++
++    for (int64_t i = ith; i < T; i += nth) {
++        const int64_t tile = i / tile_q;
++        const int64_t qq   = i % tile_q;
++
++        const int32_t * ubase = (const int32_t *) ((const char *) qsa->data + tile*qsa->nb[1]);
++        const int32_t   nu    = ubase[0];
++        const int32_t * ids   = ubase + 1;
++        const int32_t * qm    = ubase + 1 + u_max;
++        const int32_t * tail  = qm + tile_q*n_words;
++
++        cells.clear();
++        for (int64_t u = 0; u < nu; ++u) {
++            const uint32_t bit = (uint32_t) (qm[qq*n_words + u/32] >> (u % 32)) & 1u;
++            if (!bit) {
++                continue;
++            }
++            const int32_t p = ids[u];
++            if (p < 0 || p >= n_pool) {
++                continue;
++            }
++            for (int64_t j = 0; j < kpool; ++j) {
++                const int32_t c = *(const int32_t *) ((const char *) pools->data + j*pools->nb[0] + (int64_t) p*pools->nb[1]);
++                if (c >= 0 && c < n_kv) {
++                    cells.push_back(c);
++                }
++            }
++        }
++        for (int64_t j = 0; j < n_tail; ++j) {
++            const int32_t c = tail[qq*n_tail + j];
++            if (c >= 0 && c < n_kv) {
++                cells.push_back(c);
++            }
++        }
++
++        for (int64_t h = 0; h < H; ++h) {
++            const int64_t hk = h / gqa;
++            const char * qrow = (const char *) q->data + i*q->nb[1] + h*q->nb[2];
++
++            for (int64_t d = 0; d < DKQ; ++d) {
++                qv[d] = *(const float *) (qrow + d*q->nb[0]);
++            }
++
++            // online-softmax equivalent, two passes in F32
++            float mx = -INFINITY;
++            for (const int32_t c : cells) {
++                const char * krow = (const char *) k->data + c*k->nb[1] + hk*k->nb[2];
++                float s = 0.0f;
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    s += qv[d]*load(k, krow + d*k->nb[0]);
++                }
++                s *= scale;
++                mx = s > mx ? s : mx;
++            }
++
++            char * orow = (char *) dst->data + h*dst->nb[1] + i*dst->nb[2];
++
++            if (!(mx > -INFINITY)) {
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    *(float *) (orow + d*dst->nb[0]) = 0.0f;
++                }
++                continue;
++            }
++
++            for (int64_t d = 0; d < DKQ; ++d) {
++                acc[d] = 0.0f;
++            }
++            float sum = 0.0f;
++            for (const int32_t c : cells) {
++                const char * krow = (const char *) k->data + c*k->nb[1] + hk*k->nb[2];
++                float s = 0.0f;
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    s += qv[d]*load(k, krow + d*k->nb[0]);
++                }
++                s = expf(s*scale - mx);
++                sum += s;
++
++                const char * vrow = (const char *) v->data + c*v->nb[1] + hk*v->nb[2];
++                for (int64_t d = 0; d < DKQ; ++d) {
++                    acc[d] += s*load(v, vrow + d*v->nb[0]);
++                }
++            }
++
++            const float inv = sum > 0.0f ? 1.0f/sum : 0.0f;
++            for (int64_t d = 0; d < DKQ; ++d) {
++                *(float *) (orow + d*dst->nb[0]) = acc[d]*inv;
++            }
++        }
++    }
++}
++
++void ggml_compute_forward_flash_attn_ext_qsa(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    ggml_compute_forward_flash_attn_ext_qsa_f32(params, dst);
++}
++
+ // ggml_compute_forward_qsa_union
+ 
+ void ggml_compute_forward_qsa_union(
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 996b31a..89437d3 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -110,6 +110,7 @@ void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params,
+ void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_qsa_union(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_flash_attn_ext_qsa(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index c659408..9697b60 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -508,7 +508,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+ template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
+     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
+     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
+-    typename T_K, typename T_V>
++    typename T_K, typename T_V, bool use_kv_rows = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+         const float2 * const __restrict__ Q_f2,
+         const T_K    * const __restrict__ K_h2,
+@@ -553,7 +553,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+ #ifdef TURING_MMA_AVAILABLE
+     constexpr bool KV_indirection = true;
+ #else
+-    constexpr bool KV_indirection = use_sparse;
++    constexpr bool KV_indirection = use_sparse || use_kv_rows;
+ #endif // TURING_MMA_AVAILABLE
+ 
+     constexpr int DKQp = GGML_PAD(DKQ, 16);
+@@ -1164,7 +1164,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
+ };
+ #endif // defined(TURING_MMA_AVAILABLE)
+ 
+-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V, bool q_share>
++template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V, bool q_share, bool use_kv_rows = false>
+ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const float2 * const __restrict__ Q_f2,
+         const T_K    * const __restrict__ K_h2,
+@@ -1217,7 +1217,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+ #ifdef TURING_MMA_AVAILABLE
+     constexpr bool KV_indirection = true;
+ #else
+-    constexpr bool KV_indirection = use_sparse;
++    constexpr bool KV_indirection = use_sparse || use_kv_rows;
+ #endif // TURING_MMA_AVAILABLE
+ 
+     constexpr int DKQp = GGML_PAD(DKQ, 16);
+@@ -1394,7 +1394,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, jt, kb0, kb0_next, k_VKQ_sup);
+@@ -1404,7 +1404,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         constexpr int  k_VKQ_sup = nbatch_fa;
+         flash_attn_ext_f16_iter
+             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+@@ -1415,7 +1415,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+@@ -1424,7 +1424,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
+         flash_attn_ext_f16_iter
+             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+@@ -1435,7 +1435,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                  ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                  KQ_max, KQ_rowsum, jt, kb0, kb0 + 1, k_VKQ_sup);
+@@ -1444,7 +1444,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         constexpr int  k_VKQ_sup = nbatch_fa;
+         flash_attn_ext_f16_iter
+             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
+-             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V>
++             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, T_K, T_V, use_kv_rows>
+             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+@@ -1858,7 +1858,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
+            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
+ }
+ 
+-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V, bool q_share>
++template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V, bool q_share, bool use_kv_rows = false>
+ __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
+ static __global__ void flash_attn_ext_f16(
+         const float2 * Q_ptr,
+@@ -2018,12 +2018,12 @@ static __global__ void flash_attn_ext_f16(
+         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
+         if (kb0_start == 0) {
+             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
+-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share>
++            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share, use_kv_rows>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         } else {
+             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
+-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share>
++            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share, use_kv_rows>
+                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         }
+@@ -2071,7 +2071,7 @@ static __global__ void flash_attn_ext_f16(
+ 
+     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
+     constexpr bool needs_fixup = false;
+-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share>
++    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, q_share, use_kv_rows>
+         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
+          ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+ #else
+@@ -2090,7 +2090,7 @@ static __global__ void flash_attn_ext_f16(
+ 
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
+ 
+-template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool q_share = false>
++template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool q_share = false, bool use_kv_rows = false>
+ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
+     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
+@@ -2148,7 +2148,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+         if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
+                 constexpr bool use_sparse_kernel = true;
+-                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share>;
++                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share, use_kv_rows>;
+                 use_sparse = true;
+ 
+                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+@@ -2158,7 +2158,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+                 }
+             } else {
+                 constexpr bool use_sparse_kernel = false;
+-                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share>;
++                fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share, use_kv_rows>;
+ 
+                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+                 if (!shared_memory_limit_raised[id]) {
+@@ -2170,7 +2170,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+ #endif // !defined(GGML_USE_MUSA)
+         {
+             constexpr bool use_sparse_kernel = false;
+-            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share>;
++            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share, use_kv_rows>;
+ 
+             static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+             if (!shared_memory_limit_raised[id]) {
+@@ -2181,7 +2181,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+     } else {
+         constexpr bool use_logit_softcap = true;
+         constexpr bool use_sparse_kernel = false;
+-        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share>;
++        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, q_share, use_kv_rows>;
+ 
+         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
+         if (!shared_memory_limit_raised[id]) {
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cu b/ggml/src/ggml-cuda/fattn-qsa.cu
+new file mode 100644
+index 0000000..c2cc898
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qsa.cu
+@@ -0,0 +1,196 @@
++#include "fattn-qsa.cuh"
++#include "fattn-mma-f16.cuh"
++
++// Sparse QSA FlashAttention block: 4-query tile x KV head.
++//
++// GGML_OP_FLASH_ATTN_EXT_QSA consumes the device-side union of Phase 2a
++// ([n_union, ids, qmask[4][W], tail[4][kpool-1]] per 4-query tile) and runs the
++// attention over the union cells only, with the per-query qmask as the mask.
++//
++// The kernel body is the tuned gfx1151 MMA FlashAttention tile: the union is
++// expanded on the device into a compact per-tile row list plus a compact
++// [n_cols, 4] mask (both a small fraction of the dense [n_kv, n_tokens] mask),
++// and the existing MMA kernel is launched with K/V row indirection. The block
++// then computes 4 queries x (n_head/n_head_kv) query heads against one shared
++// union list, exactly like the dense path computes them against the dense KV
++// cache - just over 8-15% of the cells. Numerics: same F32 online softmax, same
++// KQ scale, same K/V types, so selected-set equivalence implies output parity.
++
++#define QSA_FA_TILE_Q 4
++
++static __device__ __forceinline__ half qsa_fa_neg_inf() {
++    return __ushort_as_half((unsigned short) 0xFC00);
++}
++
++// rows [n_cols, n_tile] I32, mask [n_cols, QSA_FA_TILE_Q, 1, n_tile] F16
++template <int TQ>
++static __global__ void qsa_expand_kernel(
++        const int32_t * __restrict__ qsa,
++        const int32_t * __restrict__ pools,
++        int32_t       * __restrict__ rows,
++        half          * __restrict__ mask,
++        const int qsa_s, const int n_pool, const int kpool, const int u_max,
++        const int n_words, const int n_kv, const int ncols) {
++    const int t   = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const int32_t * base = qsa + int64_t(t)*qsa_s;
++    const int       nu   = base[0];
++    const int32_t * ids  = base + 1;
++    const int32_t * qm   = base + 1 + u_max;
++    const int32_t * tail = qm + TQ*n_words;
++
++    const int n_tail   = kpool - 1;
++    const int union_c  = u_max*kpool;
++
++    const half neg_inf = qsa_fa_neg_inf();
++
++    for (int c = tid; c < ncols; c += blockDim.x) {
++        int      row  = -1;
++        uint32_t keep = 0;
++
++        if (c < union_c) {
++            const int u = c / kpool;
++            const int j = c - u*kpool;
++            if (u < nu) {
++                const int p = ids[u];
++                if (p >= 0 && p < n_pool) {
++                    const int cell = pools[j + p*kpool];
++                    if (cell >= 0 && cell < n_kv) {
++                        row = cell;
++                    }
++                }
++            }
++            if (row >= 0) {
++                for (int q = 0; q < TQ; ++q) {
++                    const uint32_t bit = (uint32_t) (qm[q*n_words + (u >> 5)] >> (u & 31)) & 1u;
++                    keep |= bit << q;
++                }
++            }
++        } else if (c < union_c + TQ*n_tail) {
++            const int r = c - union_c;
++            const int q = r / n_tail;
++            const int j = r - q*n_tail;
++            const int cell = tail[q*n_tail + j];
++            if (cell >= 0 && cell < n_kv) {
++                row  = cell;
++                keep = 1u << q;
++            }
++        }
++
++        rows[t*ncols + c] = row;
++
++        half * m = mask + int64_t(t)*ncols*TQ + c;
++        for (int q = 0; q < TQ; ++q) {
++            m[q*ncols] = (keep & (1u << q)) ? __float2half(0.0f) : neg_inf;
++        }
++    }
++}
++
++static void ggml_cuda_flash_attn_ext_qsa_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * qsa   = dst->src[3];
++    const ggml_tensor * pools = dst->src[4];
++
++    const int64_t DKQ = q->ne[0];
++    const int64_t T   = q->ne[1];
++    const int64_t H   = q->ne[2];
++    const int64_t Hkv = k->ne[2];
++
++    const int64_t tile_q  = ggml_get_op_params_i32(dst, 3);
++    const int64_t u_max   = ggml_get_op_params_i32(dst, 2);
++    const int64_t kpool   = ggml_get_op_params_i32(dst, 1);
++    const int64_t n_kv    = ggml_get_op_params_i32(dst, 4);
++
++    GGML_ASSERT(tile_q == QSA_FA_TILE_Q);
++    GGML_ASSERT(q->ne[3] == 1);
++    GGML_ASSERT(T % tile_q == 0);
++    GGML_ASSERT(DKQ == 256 && k->ne[0] == 256 && v->ne[0] == 256);
++    GGML_ASSERT(H == Hkv*8);
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++    GGML_ASSERT(qsa->type == GGML_TYPE_I32 && pools->type == GGML_TYPE_I32);
++
++    const int64_t n_tile = qsa->ne[1];
++    GGML_ASSERT(n_tile*tile_q == T);
++    GGML_ASSERT(pools->ne[0] == kpool);
++    GGML_ASSERT((int64_t) qsa->ne[0] == GGML_QSA_UNION_WORDS(u_max, tile_q, kpool));
++
++    // the widest union the 4-query tile can select, padded so the per-tile list length
++    // scan and the GQA fast path of the MMA kernel apply (FATTN_KQ_STRIDE == 256)
++    const int64_t n_cols_raw = u_max*kpool + tile_q*(kpool - 1);
++    const int64_t n_cols     = (n_cols_raw + 255)/256*256;
++
++    ggml_cuda_pool & pool = ctx.pool();
++    ggml_cuda_pool_alloc<int32_t> rows(pool, (size_t) n_cols*n_tile);
++    ggml_cuda_pool_alloc<half>    mask(pool, (size_t) n_cols*tile_q*n_tile);
++
++    {
++        const dim3 block_dim(256, 1, 1);
++        const dim3 grid_dim((unsigned) n_tile, 1, 1);
++        const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dim, block_dim, 0, ctx.stream());
++        ggml_cuda_kernel_launch(qsa_expand_kernel<QSA_FA_TILE_Q>, lp,
++            (const int32_t *) qsa->data,
++            (const int32_t *) pools->data,
++            rows.ptr,
++            mask.ptr,
++            (int) (qsa->nb[1]/sizeof(int32_t)),
++            (int) pools->ne[1], (int) kpool, (int) u_max,
++            (int) ((u_max + 31)/32), (int) n_kv, (int) n_cols);
++        CUDA_CHECK(cudaGetLastError());
++    }
++
++    // K and V are the real cache tensors; the row list picks the union cells.
++    ggml_tensor K = *k;
++    ggml_tensor V = *v;
++
++    // Q is laid out as [D, T, H, 1] (post permute), the tile view is [D, 4, H, n_tile]
++    ggml_tensor Q = {};
++    Q.type = GGML_TYPE_F32;
++    Q.ne[0] = DKQ; Q.ne[1] = tile_q; Q.ne[2] = H; Q.ne[3] = n_tile;
++    Q.nb[0] = sizeof(float); Q.nb[1] = q->nb[1]; Q.nb[2] = q->nb[2]; Q.nb[3] = tile_q*q->nb[1];
++    Q.data = q->data;
++
++    ggml_tensor M = {};
++    M.type = GGML_TYPE_F16;
++    M.ne[0] = n_cols; M.ne[1] = tile_q; M.ne[2] = 1; M.ne[3] = n_tile;
++    M.nb[0] = sizeof(half); M.nb[1] = sizeof(half)*n_cols; M.nb[2] = sizeof(half)*n_cols*tile_q;
++    M.nb[3] = sizeof(half)*n_cols*tile_q;
++    M.data = mask.ptr;
++
++    ggml_tensor R = {};
++    R.type = GGML_TYPE_I32;
++    R.ne[0] = n_cols; R.ne[1] = n_tile; R.ne[2] = 1; R.ne[3] = 1;
++    R.nb[0] = sizeof(int32_t); R.nb[1] = sizeof(int32_t)*n_cols;
++    R.nb[2] = sizeof(int32_t)*n_cols*n_tile; R.nb[3] = R.nb[2];
++    R.data = rows.ptr;
++
++    // the output keeps the dense FA layout [D, H, T, 1]: the kernel writes it with
++    // the tile view [D, 4, H, n_tile] (token stride D*H, head stride D)
++    ggml_tensor KQV = {};
++    KQV.type = GGML_TYPE_F32;
++    KQV.ne[0] = DKQ; KQV.ne[1] = tile_q; KQV.ne[2] = H; KQV.ne[3] = n_tile;
++    KQV.nb[0] = sizeof(float); KQV.nb[1] = sizeof(float)*DKQ*H; KQV.nb[2] = sizeof(float)*DKQ;
++    KQV.nb[3] = sizeof(float)*DKQ*H*tile_q;
++    KQV.data = dst->data;
++    KQV.op   = GGML_OP_FLASH_ATTN_EXT; // the MMA launcher shares the dense FA host path
++
++    float scale = 0.0f;
++    memcpy(&scale, dst->op_params, sizeof(float));
++    memset(KQV.op_params, 0, sizeof(KQV.op_params));
++    memcpy(KQV.op_params, &scale, sizeof(float));
++
++    KQV.src[0] = &Q;
++    KQV.src[1] = &K;
++    KQV.src[2] = &V;
++    KQV.src[3] = &M;
++    KQV.src[4] = nullptr;
++    KQV.src[5] = &R;
++
++    ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, QSA_FA_TILE_Q, 8, GGML_TYPE_F16, GGML_TYPE_F16, false, true>(ctx, &KQV);
++}
++
++void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_flash_attn_ext_qsa_launch(ctx, dst);
++}
+diff --git a/ggml/src/ggml-cuda/fattn-qsa.cuh b/ggml/src/ggml-cuda/fattn-qsa.cuh
+new file mode 100644
+index 0000000..e29b129
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-qsa.cuh
+@@ -0,0 +1,3 @@
++#include "common.cuh"
++
++void ggml_cuda_op_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 5f0a62e..1e4ba4b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -79,6 +79,7 @@
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml-cuda/qsa-union.cuh"
++#include "ggml-cuda/fattn-qsa.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -3379,6 +3380,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_FLASH_ATTN_EXT:
+             ggml_cuda_flash_attn_ext(ctx, dst);
+             break;
++        case GGML_OP_FLASH_ATTN_EXT_QSA:
++            ggml_cuda_op_flash_attn_ext_qsa(ctx, dst);
++            break;
++
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -5178,6 +5183,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 op->type == GGML_TYPE_I32 && op->src[0]->type == GGML_TYPE_I32 &&
+                 op->src[2]->type == GGML_TYPE_I32 && op->src[3]->type == GGML_TYPE_I32 &&
+                 (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
++        case GGML_OP_FLASH_ATTN_EXT_QSA:
++            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 &&
++                op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
++                op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 &&
++                op->src[3]->type == GGML_TYPE_I32 && op->src[4]->type == GGML_TYPE_I32 &&
++                op->src[0]->ne[0] == 256 && op->src[1]->ne[0] == 256 && op->src[2]->ne[0] == 256 &&
++                op->src[0]->ne[2] == 8*op->src[1]->ne[2] && op->src[0]->ne[3] == 1 &&
++                op->src[1]->ne[3] == 1 && op->src[2]->ne[3] == 1;
+         case GGML_OP_CUSTOM:
+             return ggml_cuda_internal_op_supported(op);
+         case GGML_OP_SLEEP:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index e399a82..1e4ab30 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1082,6 +1082,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "FILL",
+ 
+     "FLASH_ATTN_EXT",
++    "FLASH_ATTN_EXT_QSA",
+     "FLASH_ATTN_BACK",
+     "SSM_CONV",
+     "SSM_SCAN",
+@@ -1122,7 +1123,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "MOE_FFN_QWEN4",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1201,6 +1202,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "fill(x, c)",
+ 
+     "flash_attn_ext(x)",
++    "flash_attn_ext_qsa(q, k, v, qsa, pools)",
+     "flash_attn_back(x)",
+     "ssm_conv(x)",
+     "ssm_scan(x)",
+@@ -1242,7 +1244,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "moe_ffn_qwen4(x, router, up, gate, down, up_b, gate_b, down_b)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5652,6 +5654,50 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
+     return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit_softcap);
+ }
+ 
++// ggml_flash_attn_ext_qsa
++
++struct ggml_tensor * ggml_flash_attn_ext_qsa(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * qsa,
++        struct ggml_tensor  * pools,
++        float                 scale) {
++    GGML_ASSERT(q->type == GGML_TYPE_F32);
++    GGML_ASSERT(q->nb[0] == sizeof(float));
++    GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++    GGML_ASSERT(qsa->type == GGML_TYPE_I32 && pools->type == GGML_TYPE_I32);
++    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
++    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[0] == v->ne[0]);
++    GGML_ASSERT(q->ne[1] % 4 == 0 && qsa->ne[1]*4 == q->ne[1]);
++    GGML_ASSERT(pools->ne[1] > 0 && pools->ne[0] > 2);
++
++    const int32_t tile_q = ggml_get_op_params_i32(qsa, 0);
++    const int32_t u_max  = ggml_get_op_params_i32(qsa, 1);
++    GGML_ASSERT(tile_q == 4);
++    GGML_ASSERT((int64_t) qsa->ne[0] == GGML_QSA_UNION_WORDS(u_max, tile_q, pools->ne[0]));
++
++    // permute(0, 2, 1, 3), as ggml_flash_attn_ext
++    int64_t ne[4] = { v->ne[0], q->ne[2], q->ne[1], q->ne[3] };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
++
++    ggml_set_op_params_f32(result, 0, scale);
++    ggml_set_op_params_i32(result, 1, (int32_t) pools->ne[0]); // kpool
++    ggml_set_op_params_i32(result, 2, u_max);
++    ggml_set_op_params_i32(result, 3, tile_q);
++    ggml_set_op_params_i32(result, 4, (int32_t) k->ne[1]);     // n_kv
++
++    result->op     = GGML_OP_FLASH_ATTN_EXT_QSA;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = qsa;
++    result->src[4] = pools;
++
++    return result;
++}
++
+ 
+ enum ggml_prec ggml_flash_attn_ext_get_prec(
+         const struct ggml_tensor * a) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 111d9d6..0ffc048 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -325,6 +325,16 @@ llama_context::llama_context(
+         }
+     }
+ 
++    // Phase 2b: sparse FlashAttention over the QSA union, default off
++    cparams.qsa_sparse = false;
++    if (hparams.indexer_top_k > 0) {
++        const char * env = getenv("LLAMA_QWEN4_QSA_SPARSE");
++        cparams.qsa_sparse = env != nullptr && atoi(env) != 0;
++        if (cparams.qsa_sparse) {
++            LLAMA_LOG_INFO("%s: QSA sparse FlashAttention enabled (LLAMA_QWEN4_QSA_SPARSE)\n", __func__);
++        }
++    }
++
+     // with causal attention, the batch size is limited by the context size
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+ 
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 9c07433..0f65169 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -47,6 +47,7 @@ struct llama_cparams {
+     bool fused_top_k_mask;   // use fused top-k sparse attention mask
+     bool auto_ftkm;
+     bool qsa_union;          // build the device-side QSA union per 4-query tile (Phase 2a, opt-in)
++    bool qsa_sparse;         // consume the QSA union in the sparse FlashAttention kernel (Phase 2b, opt-in)
+     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
+     bool auto_fkvr;
+     bool no_perf;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..3771d3f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3208,7 +3208,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+                float   kq_scale,
+                  int   il,
+          ggml_tensor * k_scale,
+-         ggml_tensor * v_scale) const {
++         ggml_tensor * v_scale,
++         ggml_tensor * qsa,
++         ggml_tensor * qsa_pools) const {
+     const bool v_trans = v->nb[1] > v->nb[2];
+ 
+     // split the batch into streams if needed
+@@ -3247,20 +3249,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+         }
+ 
+-        if (kv_rows) {
+-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
+-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++        if (qsa) {
++            // sparse QSA attention: the union + qmask replace the dense mask, nothing to fuse
++            GGML_ASSERT(!kq_mask && !kv_rows && kq_scale == kq_scale);
++            cur = ggml_flash_attn_ext_qsa(ctx0, q, k, v, qsa, qsa_pools, kq_scale);
+         } else {
+-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+-        }
+-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
++            if (kv_rows) {
++                cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
++                                               hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++            } else {
++                cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
++                                          hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++            }
++            res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+ 
+-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+-        ggml_flash_attn_ext_set_sinks(cur, sinks);
+-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+-        ggml_prec_set_acc(cur, GGML_PREC_F32);
++            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
++            ggml_flash_attn_ext_set_sinks(cur, sinks);
++            GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
++            ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
++            ggml_prec_set_acc(cur, GGML_PREC_F32);
++        }
+ 
+         if (v_mla) {
+ #if 0
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..f185eb7 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1374,7 +1374,9 @@ struct llm_graph_context {
+                   float   kq_scale,
+                     int   il,
+             ggml_tensor * k_scale = nullptr,
+-            ggml_tensor * v_scale = nullptr) const;
++            ggml_tensor * v_scale = nullptr,
++            ggml_tensor * qsa = nullptr,        // [words, n_tokens/4] i32, sparse QSA attention instead of the mask
++            ggml_tensor * qsa_pools = nullptr) const;
+ 
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 86543c3..2ab6e20 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3191,6 +3191,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * k_cur,
+                     ggml_tensor * v_cur,
+                     ggml_tensor * sel,
++                    ggml_tensor * qsa,
++                    ggml_tensor * qsa_pools,
+                         int64_t   n_sel,
+                           float   kq_scale,
+                             int   il);
+@@ -3204,7 +3206,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+           llm_graph_input_kpool * inp_kpool,
+                     ggml_tensor * cur,
+                     ggml_tensor * inp_pos,
+-                            int   il);
++                            int   il,
++                    ggml_tensor ** qsa_out);
+ 
+         ggml_tensor * build_layer_attn_linear(
+              llm_graph_input_rs * inp,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index a936325..258cae8 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -842,7 +842,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+         llm_graph_input_kpool *                 inp_kpool,
+         ggml_tensor *                           cur,
+         ggml_tensor *                           inp_pos,
+-        int                                     il) {
++        int                                     il,
++        ggml_tensor **                          qsa_out) {
+     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
+ 
+     const int64_t idx_dim = hparams.indexer_head_size;
+@@ -905,6 +906,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+     cb(top_k, "indexer_top_k", il);
+ 
++    // Phase 2b: the sparse FA kernel consumes the union, so the dense [n_kv, n_tokens] mask is never
++    // built. The op requires a single stream, f16 K/V and a tile-aligned ubatch; anything else keeps
++    // the dense path below.
++    const bool qsa_sparse = cparams.qsa_sparse && cparams.flash_attn && !cparams.kv_quantized &&
++        inp_kpool->n_kv >= 8192 && n_tokens >= 4 && n_tokens % 4 == 0;
++    if (qsa_sparse) {
++        ggml_tensor * qsa_union = ggml_qsa_union(ctx0, top_k, score, inp_kpool->pool_idxs,
++                inp_kpool->tail_idxs, 4, 0);
++        cb(qsa_union, "qsa_union", il);
++        *qsa_out = qsa_union;
++        return nullptr;
++    }
++
+     // Phase 2a: the device-side union of the picks of each 4-query tile. This is a side node while the
+     // sparse FA kernel is missing: it runs on the device, is graph-capture safe, and does not feed the
+     // dense mask. Phase 2b branches here to ggml_flash_attn_ext_qsa instead.
+@@ -991,6 +1005,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+         ggml_tensor *             k_cur,
+         ggml_tensor *             v_cur,
+         ggml_tensor *             sel,
++        ggml_tensor *             qsa,
++        ggml_tensor *             qsa_pools,
+         int64_t                   n_sel,
+         float                     kq_scale,
+         int                       il) {
+@@ -1027,13 +1043,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+ 
+-    // the selection replaces the kq_mask: split it into the streams of the K view
+-    const int64_t n_stream = k->ne[3];
+-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+-    cb(sel, "kq_mask_qsa", il);
++    ggml_tensor * cur;
++    if (qsa) {
++        // Phase 2b: the union + per-query qmask select the cells inside the kernel
++        GGML_ASSERT(sel == nullptr && k->ne[3] == 1);
++        GGML_ASSERT(k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
++        cur = build_attn_mha(q, k, v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
++                nullptr, nullptr, qsa, qsa_pools);
++    } else {
++        // the selection replaces the kq_mask: split it into the streams of the K view
++        const int64_t n_stream = k->ne[3];
++        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
++        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
++        cb(sel, "kq_mask_qsa", il);
+ 
+-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    }
+     cb(cur, "kqv_out", il);
+ 
+     // the rotation is its own inverse, so undo it on the value side of the output
+@@ -1057,7 +1082,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
+     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+ 
+-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
++    ggml_tensor * qsa_union = nullptr;
++    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, &qsa_union) : nullptr;
+ 
+     // Qwen3Next uses a single Q projection that outputs query + gate
+     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
+@@ -1100,8 +1126,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+-    if (sel) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
++    if (sel || qsa_union) {
++        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, qsa_union, inp_kpool->pool_idxs, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index fc1d74f..2c8a744 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -373,6 +373,7 @@ endif()
+ 
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+ llama_build(test-qsa-union.cpp LINK ggml)
++llama_build(test-qsa-fa.cpp LINK ggml)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 79e81b0..35b31e3 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -11642,6 +11642,126 @@ struct test_top_k_mask : public test_case {
+     }
+ };
+ 
++
++// GGML_OP_FLASH_ATTN_EXT_QSA
++struct test_flash_attn_ext_qsa : public test_case {
++    const int64_t n_kv;
++    const int64_t n_tokens;
++    const int64_t u_max;
++    const int     mode; // 0: random picks, 1: every query of a tile picks the same pools (dense-equivalent), 2: dead queries
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_kv, n_tokens, u_max, mode);
++    }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    test_flash_attn_ext_qsa(int64_t n_kv = 1024, int64_t n_tokens = 8, int64_t u_max = 32, int mode = 0)
++        : n_kv(n_kv), n_tokens(n_tokens), u_max(u_max), mode(mode) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t DKQ = 256;
++        const int64_t nh  = 16;
++        const int64_t nhkv = 2;
++        const int64_t kpool = 4;
++        const int64_t n_pool = n_kv/kpool;
++        const int64_t n_top = u_max/4;
++
++        ggml_tensor * q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DKQ, nh, n_tokens, 1);
++        ggml_set_name(q0, "q");
++        ggml_tensor * q = ggml_permute(ctx, q0, 0, 2, 1, 3); // [D, n_tokens, nh, 1]
++
++        ggml_tensor * k0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DKQ, nhkv, n_kv, 1);
++        ggml_set_name(k0, "k");
++        ggml_tensor * v0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DKQ, nhkv, n_kv, 1);
++        ggml_set_name(v0, "v");
++
++        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3); // [D, n_kv, nhkv, 1]
++        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
++
++        ggml_tensor * pools = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
++        ggml_set_name(pools, "pools");
++        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
++        ggml_set_name(top_k, "top_k");
++        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tokens);
++        ggml_set_name(score, "score");
++        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tokens);
++        ggml_set_name(tail, "tail");
++
++        ggml_tensor * qsa = ggml_qsa_union(ctx, top_k, score, pools, tail, 4, u_max);
++        ggml_set_name(qsa, "qsa");
++
++        ggml_tensor * out = ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, 1.0f/sqrtf((float) DKQ));
++        ggml_set_name(out, "out");
++
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int64_t kpool = 4;
++        const int64_t n_pool = n_kv/kpool;
++        const int64_t n_top = u_max/4;
++
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0) {
++                init_tensor_uniform(t);
++            } else if (strcmp(t->name, "pools") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t p = 0; p < n_pool; ++p) {
++                    for (int64_t j = 0; j < kpool; ++j) {
++                        const int64_t c = p*kpool + j;
++                        data[j + p*kpool] = c < n_kv ? (int32_t) c : (int32_t) n_kv;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (strcmp(t->name, "top_k") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t i = 0; i < n_tokens; ++i) {
++                    for (int64_t j = 0; j < n_top; ++j) {
++                        const int64_t base = (i/4)*7 + j;
++                        int64_t p;
++                        if (mode == 1) {
++                            p = base % (n_pool - 1);
++                        } else if (mode == 2 && i % 4 == 0) {
++                            p = (base + 3) % (n_pool - 1); // points into the dead score set below
++                        } else {
++                            p = (base + (i % 4)) % (n_pool - 1);
++                        }
++                        data[i*n_top + j] = (int32_t) p;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            } else if (strcmp(t->name, "score") == 0) {
++                std::vector<float> data(ggml_nelements(t), 0.0f);
++                if (mode == 2) {
++                    for (int64_t i = 0; i < n_tokens; ++i) {
++                        if (i % 4 != 0) {
++                            continue;
++                        }
++                        for (int64_t p = 0; p < n_pool; ++p) {
++                            if (p % 5 == 3) {
++                                data[p + i*n_pool] = -INFINITY;
++                            }
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
++            } else if (strcmp(t->name, "tail") == 0) {
++                std::vector<int32_t> data(ggml_nelements(t));
++                for (int64_t i = 0; i < n_tokens; ++i) {
++                    for (int64_t j = 0; j < kpool - 1; ++j) {
++                        data[i*(kpool - 1) + j] = (mode == 2 && i % 4 == 0)
++                            ? -1 : (int32_t) ((n_pool - 1)*kpool + (i + j) % kpool);
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
++            }
++        }
++    }
++};
++
+ // GGML_OP_QSA_UNION
+ struct test_qsa_union : public test_case {
+     const int64_t n_pool;
+@@ -12666,6 +12786,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_qsa_union(1, 1, 1, 1, 2, false));
+     test_cases.emplace_back(new test_qsa_union(1001, 7, 129, 5, 3, true));
+ 
++    // QSA sparse FlashAttention: the union + qmask must select the same cells on every backend
++    test_cases.emplace_back(new test_flash_attn_ext_qsa(1024, 8, 32, 0));
++    test_cases.emplace_back(new test_flash_attn_ext_qsa(1024, 8, 64, 0));
++    test_cases.emplace_back(new test_flash_attn_ext_qsa(4096, 8, 64, 1));
++    test_cases.emplace_back(new test_flash_attn_ext_qsa(1024, 8, 32, 2));
++    test_cases.emplace_back(new test_flash_attn_ext_qsa(2048, 4, 16, 0));
++
+     // glu ops
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int v : {0, 1}) {
+diff --git a/tests/test-qsa-fa.cpp b/tests/test-qsa-fa.cpp
+new file mode 100644
+index 0000000..3d80d64
+--- /dev/null
++++ b/tests/test-qsa-fa.cpp
+@@ -0,0 +1,398 @@
++// QSA Phase 2b: sparse FlashAttention parity against the dense-mask FlashAttention.
++//
++// Builds one graph with both
++//   - ggml_flash_attn_ext over the whole KV cache with a dense [n_kv, n_tokens] f16 mask, and
++//   - ggml_flash_attn_ext_qsa over the QSA union + per-query qmask (built by ggml_qsa_union),
++// from the same q/k/v and the same selected cells, runs it on the CUDA backend and compares the
++// outputs. This is the kernel-math check: Phase 2a already proved the union + qmask reconstruct the
++// dense mask exactly, so the two outputs must agree within F16 K/V + F32 accumulation noise.
++//
++// Usage: test-qsa-fa [--n-kv N] [--n-tokens T] [--u-max U] [--seed S] [--backend cpu|cuda]
++//                    [--shuffle] [--dead-query]
++//
++// --shuffle    feed a pre-built union with the ids in non-ascending order (the op must not require sorted input)
++// --dead-query one query per tile selects no cell at all (all-masked row -> zero output)
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-cuda.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++static void fail(const char * msg) {
++    fprintf(stderr, "FAIL: %s\n", msg);
++    exit(1);
++}
++
++struct selection {
++    int64_t n_top;
++    std::vector<int32_t>    top_k;   // [n_top, n_tokens]
++    std::vector<float>      score;   // [n_pool, n_tokens]
++    std::vector<int32_t>    tail;    // [kpool-1, n_tokens]
++    std::vector<int32_t>    pools;   // [kpool, n_pool]
++    std::vector<int32_t>    qsa;     // [words, n_tile], only for --shuffle
++    std::vector<ggml_fp16_t> mask;   // [n_kv, n_tokens]
++};
++
++// build the same inputs a real QSA layer feeds: the indexer picks per token, the pool cells, the tail
++static selection build_selection(int64_t n_kv, int64_t n_tokens, int64_t u_max,
++                                 uint32_t seed, bool shuffle_ids, bool dead_query) {
++    const int64_t kpool = 4;
++    const int64_t n_pool = n_kv/kpool;
++    const int64_t n_top = u_max/4;
++    const int64_t n_tile = n_tokens/4;
++    const int64_t n_words = (u_max + 31)/32;
++    const int64_t words = 1 + u_max + 4*n_words + 4*(kpool - 1);
++
++    std::mt19937 gen(seed);
++
++    selection s;
++    s.n_top = n_top;
++    s.top_k.assign(n_top*n_tokens, 0);
++    s.score.assign(n_pool*n_tokens, 0.0f);
++    s.tail.assign((kpool - 1)*n_tokens, 0);
++    s.pools.assign(kpool*n_pool, (int32_t) n_kv);
++    s.mask.assign((size_t) n_kv*n_tokens, ggml_fp32_to_fp16(-INFINITY));
++
++    for (int64_t p = 0; p < n_pool; ++p) {
++        for (int64_t j = 0; j < kpool; ++j) {
++            s.pools[j + p*kpool] = (int32_t) (p*kpool + j);
++        }
++    }
++
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        const bool dead = dead_query && (i % 4 == 0);
++        for (int64_t j = 0; j < n_top; ++j) {
++            int64_t p = ((i/4)*7 + j*3 + (i % 4)) % (n_pool - 1); // the last pool is reserved for tails
++            s.top_k[j + i*n_top] = (int32_t) p;
++            if (dead || p % 17 == 5) {
++                s.score[p + i*n_pool] = -INFINITY;
++            }
++        }
++        for (int64_t j = 0; j < kpool - 1; ++j) {
++            s.tail[j + i*(kpool - 1)] = (dead || (j == 0 && i % 9 == 0))
++                ? -1 : (int32_t) ((n_pool - 1)*kpool + (i + j) % kpool);
++        }
++    }
++
++    // dense mask over exactly the live picks of each query plus its tail
++    for (int64_t i = 0; i < n_tokens; ++i) {
++        ggml_fp16_t * row = s.mask.data() + i*n_kv;
++        std::vector<int32_t> seen;
++        for (int64_t j = 0; j < n_top; ++j) {
++            const int32_t p = s.top_k[j + i*n_top];
++            if (p < 0 || p >= n_pool || !(s.score[p + i*n_pool] > -INFINITY)) {
++                continue;
++            }
++            if (std::find(seen.begin(), seen.end(), p) != seen.end()) {
++                continue;
++            }
++            seen.push_back(p);
++            for (int64_t c2 = 0; c2 < kpool; ++c2) {
++                const int32_t c = s.pools[c2 + (int64_t) p*kpool];
++                if (c >= 0 && c < n_kv) {
++                    row[c] = ggml_fp32_to_fp16(0.0f);
++                }
++            }
++        }
++        for (int64_t j = 0; j < kpool - 1; ++j) {
++            const int32_t c = s.tail[j + i*(kpool - 1)];
++            if (c >= 0 && c < n_kv) {
++                row[c] = ggml_fp32_to_fp16(0.0f);
++            }
++        }
++    }
++
++    if (shuffle_ids) {
++        s.qsa.assign(words*n_tile, 0);
++        for (int64_t t = 0; t < n_tile; ++t) {
++            std::vector<int32_t> picks;
++            for (int64_t q = 0; q < 4; ++q) {
++                const int64_t i = t*4 + q;
++                for (int64_t j = 0; j < n_top; ++j) {
++                    const int32_t p = s.top_k[j + i*n_top];
++                    if (p >= 0 && p < n_pool && s.score[p + i*n_pool] > -INFINITY) {
++                        picks.push_back(p);
++                    }
++                }
++            }
++            std::sort(picks.begin(), picks.end());
++            picks.erase(std::unique(picks.begin(), picks.end()), picks.end());
++            const int64_t nu = std::min<int64_t>((int64_t) picks.size(), u_max);
++
++            std::vector<int64_t> perm(nu);
++            for (int64_t u = 0; u < nu; ++u) {
++                perm[u] = u;
++            }
++            std::shuffle(perm.begin(), perm.end(), gen);
++            std::vector<int32_t> ids_shuf(nu);
++            for (int64_t u = 0; u < nu; ++u) {
++                ids_shuf[u] = picks[perm[u]];
++            }
++
++            int32_t * base = s.qsa.data() + t*words;
++            base[0] = (int32_t) nu;
++            for (int64_t u = 0; u < u_max; ++u) {
++                base[1 + u] = u < nu ? ids_shuf[u] : 0;
++            }
++            int32_t * qm = base + 1 + u_max;
++            for (int64_t q = 0; q < 4; ++q) {
++                for (int64_t u = 0; u < nu; ++u) {
++                    const int64_t src = perm[u];
++                    const int64_t i = t*4 + q;
++                    const int32_t p = picks[src];
++                    bool live = false;
++                    for (int64_t j = 0; j < n_top; ++j) {
++                        if (s.top_k[j + i*n_top] == p && s.score[p + i*n_pool] > -INFINITY) {
++                            live = true;
++                        }
++                    }
++                    if (live) {
++                        qm[q*n_words + u/32] |= (int32_t) (1u << (u % 32));
++                    }
++                }
++            }
++            int32_t * tail = qm + 4*n_words;
++            for (int64_t q = 0; q < 4; ++q) {
++                for (int64_t j = 0; j < kpool - 1; ++j) {
++                    tail[q*(kpool - 1) + j] = s.tail[j + (t*4 + q)*(kpool - 1)];
++                }
++            }
++        }
++    }
++
++    return s;
++}
++
++int main(int argc, char ** argv) {
++    int64_t n_kv     = 8192;
++    int64_t n_tokens = 64;
++    int64_t u_max    = 512;
++    uint32_t seed    = 1234;
++    bool shuffle_ids = false;
++    bool dead_query  = false;
++    std::string backend_name = "cuda";
++
++    for (int i = 1; i < argc; ++i) {
++        if (strcmp(argv[i], "--n-kv") == 0 && i + 1 < argc)      { n_kv = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--n-tokens") == 0 && i + 1 < argc) { n_tokens = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--u-max") == 0 && i + 1 < argc)    { u_max = atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)     { seed = (uint32_t) atoll(argv[++i]); }
++        else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc)  { backend_name = argv[++i]; }
++        else if (strcmp(argv[i], "--shuffle") == 0) { shuffle_ids = true; }
++        else if (strcmp(argv[i], "--dead-query") == 0) { dead_query = true; }
++        else { fail("bad argument"); }
++    }
++    if (n_tokens % 4 != 0) {
++        fail("n_tokens must be a multiple of 4");
++    }
++
++    ggml_backend_t backend = nullptr;
++    if (backend_name == "cuda") {
++        backend = ggml_backend_cuda_init(0);
++        if (!backend) {
++            fail("no CUDA backend");
++        }
++    } else {
++        backend = ggml_backend_cpu_init();
++    }
++
++    const selection sel = build_selection(n_kv, n_tokens, u_max, seed, shuffle_ids, dead_query);
++
++    ggml_init_params params = { 256*1024*1024, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++
++    const int64_t DKQ  = 256;
++    const int64_t nh   = 16;
++    const int64_t nhkv = 2;
++    const int64_t kpool = 4;
++    const int64_t n_pool = n_kv/kpool;
++
++    ggml_tensor * q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DKQ, nh, n_tokens, 1);
++    ggml_tensor * q  = ggml_permute(ctx, q0, 0, 2, 1, 3);
++    ggml_tensor * k0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DKQ, nhkv, n_kv, 1);
++    ggml_tensor * v0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, DKQ, nhkv, n_kv, 1);
++    ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
++    ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
++    ggml_tensor * pools = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
++    ggml_tensor * mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tokens, 1, 1);
++
++    ggml_tensor * qsa;
++    if (shuffle_ids) {
++        // pre-built union, the op reads u_max/tile_q from the union op params
++        qsa = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_QSA_UNION_WORDS(u_max, 4, kpool), n_tokens/4);
++        qsa->op_params[0] = 4;
++        qsa->op_params[1] = (int32_t) u_max;
++    } else {
++        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, sel.n_top, n_tokens);
++        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, n_tokens);
++        ggml_tensor * tail  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, n_tokens);
++        ggml_set_name(top_k, "top_k");
++        ggml_set_name(score, "score");
++        ggml_set_name(tail,  "tail");
++        qsa = ggml_qsa_union(ctx, top_k, score, pools, tail, 4, u_max);
++    }
++    ggml_set_name(qsa, "qsa");
++    ggml_set_name(q0, "q");
++    ggml_set_name(k0, "k");
++    ggml_set_name(v0, "v");
++    ggml_set_name(pools, "pools");
++    ggml_set_name(mask, "mask");
++
++    ggml_tensor * dense  = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf((float) DKQ), 0.0f, 0.0f);
++    ggml_tensor * sparse = ggml_flash_attn_ext_qsa(ctx, q, k, v, qsa, pools, 1.0f/sqrtf((float) DKQ));
++    ggml_set_name(dense, "dense");
++    ggml_set_name(sparse, "sparse");
++
++    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
++    ggml_build_forward_expand(gf, dense);
++    ggml_build_forward_expand(gf, sparse);
++
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buf) {
++        fail("alloc failed");
++    }
++
++    std::vector<float> qd0;
++    std::vector<ggml_fp16_t> kd0, vd0;
++    {
++        std::mt19937 gen(seed + 1);
++        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++        std::vector<float> qd(ggml_nelements(q));
++        for (auto & x : qd) x = dist(gen);
++        ggml_backend_tensor_set(q0, qd.data(), 0, qd.size()*sizeof(float));
++
++        std::vector<ggml_fp16_t> kd(ggml_nelements(k)), vd(ggml_nelements(v));
++        for (auto & x : kd) x = ggml_fp32_to_fp16(dist(gen));
++        for (auto & x : vd) x = ggml_fp32_to_fp16(dist(gen));
++        qd0 = qd; kd0 = kd; vd0 = vd;
++        ggml_backend_tensor_set(k, kd.data(), 0, kd.size()*sizeof(ggml_fp16_t));
++        ggml_backend_tensor_set(v, vd.data(), 0, vd.size()*sizeof(ggml_fp16_t));
++
++        ggml_backend_tensor_set(pools, sel.pools.data(), 0, sel.pools.size()*sizeof(int32_t));
++        ggml_backend_tensor_set(mask,  sel.mask.data(),  0, sel.mask.size()*sizeof(ggml_fp16_t));
++        if (shuffle_ids) {
++            ggml_backend_tensor_set(qsa, sel.qsa.data(), 0, sel.qsa.size()*sizeof(int32_t));
++        } else {
++            ggml_backend_tensor_set(ggml_get_tensor(ctx, "top_k"), sel.top_k.data(), 0, sel.top_k.size()*sizeof(int32_t));
++            ggml_backend_tensor_set(ggml_get_tensor(ctx, "score"), sel.score.data(), 0, sel.score.size()*sizeof(float));
++            ggml_backend_tensor_set(ggml_get_tensor(ctx, "tail"),  sel.tail.data(),  0, sel.tail.size()*sizeof(int32_t));
++        }
++    }
++
++    ggml_backend_graph_compute(backend, gf);
++
++    std::vector<float> d(ggml_nelements(dense)), s(ggml_nelements(sparse));
++    ggml_backend_tensor_get(dense,  d.data(), 0, d.size()*sizeof(float));
++    ggml_backend_tensor_get(sparse, s.data(), 0, s.size()*sizeof(float));
++
++    double max_abs = 0.0, l2_d = 0.0, l2_e = 0.0, max_ref = 0.0;
++    int64_t n_bad = 0, n_nan = 0;
++    for (size_t i = 0; i < d.size(); ++i) {
++        if (std::isnan(d[i]) || std::isnan(s[i])) {
++            ++n_nan;
++            continue;
++        }
++        const double diff = std::fabs((double) d[i] - (double) s[i]);
++        max_abs = std::max(max_abs, diff);
++        l2_d += (double) d[i]*d[i];
++        l2_e += diff*diff;
++        max_ref = std::max(max_ref, (double) std::fabs(d[i]));
++        if (diff > 2e-3) ++n_bad;
++    }
++    const double rel_l2 = l2_d > 0.0 ? std::sqrt(l2_e/l2_d) : 0.0;
++
++    printf("test-qsa-fa: backend=%s n_kv=%lld n_tokens=%lld u_max=%lld n_top=%lld shuffle=%d dead_query=%d\n",
++           backend_name.c_str(), (long long) n_kv, (long long) n_tokens, (long long) u_max,
++           (long long) sel.n_top, (int) shuffle_ids, (int) dead_query);
++    // the PV accumulators of the MMA kernel are f16, so a different K/V summation order (union order
++    // + tails vs the dense ascending cache) shows up at the 1e-3 relative level; the cell set is exact.
++    printf("  dense vs sparse: max|d| %.3e  rel-L2 %.3e  max|ref| %.3e  outliers>2e-3 %lld  nan %lld\n",
++           max_abs, rel_l2, max_ref, (long long) n_bad, (long long) n_nan);
++
++    bool ok = max_abs < 2e-3 && rel_l2 < 5e-3 && n_nan == 0;
++
++    if (getenv("QSA_FA_DUMP")) {
++        // brute force reference on the host for token 0, head 0 from the same inputs and mask
++        std::vector<int32_t> cells;
++        for (int64_t c = 0; c < n_kv; ++c) {
++            if (sel.mask[c] != ggml_fp32_to_fp16(-INFINITY)) {
++                cells.push_back((int32_t) c);
++            }
++        }
++        double mx = -1e30, sum = 0.0;
++        std::vector<double> acc(DKQ, 0.0);
++        std::vector<double> qv(DKQ);
++        for (int64_t d = 0; d < DKQ; ++d) qv[d] = qd0[d];
++        for (int32_t c : cells) {
++            double sdot = 0.0;
++            for (int64_t d = 0; d < DKQ; ++d) sdot += qv[d]*ggml_fp16_to_fp32(kd0[d + c*DKQ*nhkv]);
++            sdot /= sqrt((double) DKQ);
++            mx = std::max(mx, sdot);
++        }
++        for (int32_t c : cells) {
++            double sdot = 0.0;
++            for (int64_t d = 0; d < DKQ; ++d) sdot += qv[d]*ggml_fp16_to_fp32(kd0[d + c*DKQ*nhkv]);
++            const double p = exp(sdot/sqrt((double) DKQ) - mx);
++            sum += p;
++            for (int64_t d = 0; d < DKQ; ++d) acc[d] += p*ggml_fp16_to_fp32(vd0[d + c*DKQ*nhkv]);
++        }
++        if (shuffle_ids) {
++            const int64_t n_words_h = (u_max + 31)/32;
++            const int32_t * base = sel.qsa.data();
++            const int32_t nu_h = base[0];
++            const int32_t * qm_h = base + 1 + u_max;
++            const int32_t * tail_h = qm_h + 4*n_words_h;
++            std::vector<int32_t> cells2;
++            printf("  host qsa: nu=%d ids=", nu_h);
++            for (int64_t u = 0; u < nu_h; ++u) printf("%d ", base[1+u]);
++            printf("qmask0=");
++            for (int64_t w = 0; w < n_words_h; ++w) printf("%08x ", qm_h[w]);
++            printf("tail0=");
++            for (int64_t j = 0; j < kpool-1; ++j) printf("%d ", tail_h[j]);
++            printf("\n");
++            for (int64_t u = 0; u < nu_h; ++u) {
++                if (!((qm_h[u/32] >> (u%32)) & 1)) continue;
++                for (int64_t j = 0; j < kpool; ++j) cells2.push_back(sel.pools[j + (int64_t) base[1+u]*kpool]);
++            }
++            for (int64_t j = 0; j < kpool-1; ++j) {
++                if (tail_h[j] >= 0) cells2.push_back(tail_h[j]);
++            }
++            double mx2 = -1e30, sum2 = 0.0;
++            std::vector<double> acc2(DKQ, 0.0);
++            for (int32_t c : cells2) {
++                double sd = 0.0;
++                for (int64_t d = 0; d < DKQ; ++d) sd += qv[d]*ggml_fp16_to_fp32(kd0[d + c*DKQ*nhkv]);
++                mx2 = std::max(mx2, sd/sqrt((double) DKQ));
++            }
++            for (int32_t c : cells2) {
++                double sd = 0.0;
++                for (int64_t d = 0; d < DKQ; ++d) sd += qv[d]*ggml_fp16_to_fp32(kd0[d + c*DKQ*nhkv]);
++                const double p = exp(sd/sqrt((double) DKQ) - mx2);
++                sum2 += p;
++                for (int64_t d = 0; d < DKQ; ++d) acc2[d] += p*ggml_fp16_to_fp32(vd0[d + c*DKQ*nhkv]);
++            }
++            printf("  brute(qsa) token0 head0: %.5f %.5f %.5f %.5f\n",
++                   acc2[0]/sum2, acc2[1]/sum2, acc2[2]/sum2, acc2[3]/sum2);
++        }
++        printf("  dump token 0 head 0: %zu cells, dense[0..3]=%.5f %.5f %.5f %.5f  sparse=%.5f %.5f %.5f %.5f  brute=%.5f %.5f %.5f %.5f\n",
++            cells.size(), d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3],
++            acc[0]/sum, acc[1]/sum, acc[2]/sum, acc[3]/sum);
++    }
++
++    printf("  %s\n", ok ? "PARITY OK" : "PARITY FAILED");
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++    return ok ? 0 : 1;
++}
+-- 
+2.43.0
+
