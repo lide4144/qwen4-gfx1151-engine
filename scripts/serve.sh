@@ -48,12 +48,13 @@ BENCH_BIN="$(dirname "$SERVER")/llama-bench"
 COMMON=(-m "$MODEL" -ngl 999 -fa on --jinja -t "$(nproc)" --host "$HOST" --port "$PORT" --alias "$ALIAS")
 [[ -n "$API_KEY" ]] && COMMON+=(--api-key "$API_KEY")
 case "$PROFILE" in
-  agent)  CTX=131072; B=16384; UB=16384; KV=f16;;
-  long)   CTX=262144; B=8192;  UB=4096;  KV=f16;;
-  lowmem) CTX=65536;  B=8192;  UB=4096;  KV=q8_0;;
-  tiny)   CTX=16384;  B=2048;  UB=512;   KV=q8_0;;
+  agent)  DEF_CTX=131072; B=16384; UB=16384; KV=f16;;
+  long)   DEF_CTX=262144; B=8192;  UB=4096;  KV=f16;;
+  lowmem) DEF_CTX=65536;  B=8192;  UB=4096;  KV=q8_0;;
+  tiny)   DEF_CTX=16384;  B=2048;  UB=512;   KV=q8_0;;
   *) echo "unknown profile: $PROFILE (agent|long|lowmem|tiny)" >&2; exit 2;;
 esac
+CTX="${CTX:-$DEF_CTX}"
 
 if [[ $BENCH -eq 1 ]]; then
   [[ -x "$BENCH_BIN" ]] || { echo "llama-bench not found" >&2; exit 1; }

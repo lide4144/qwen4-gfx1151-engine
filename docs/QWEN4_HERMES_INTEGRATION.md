@@ -140,3 +140,49 @@ byte-identical.
 Remaining before enabling the jobs for real: one end-to-end slot with real
 submissions (irreversible) to verify ATS flows, timing (expect 20-40 min for 4
 submissions) and that long-run context compaction does not break the job.
+
+## 8. Real submission run — result (2026-12-09, rest of the day)
+
+A real slot was executed against the resume pipeline. Outcome: **no submissions
+completed**; the 4 selected candidates were entered as `pending`, tailored resumes
+(1-page, validated) were produced, but the agent could not finish the Handshake
+apply form in reasonable time and was stopped after ~50 minutes on the first
+application. The 4 pending records were then marked `interrupted`.
+
+What worked:
+- engine + Hermes provider + tool calling + browser CDP + resume tailoring;
+- first run selected 4 candidates (Samsung Research America, Stardust AI, Amazon,
+  Microsoft) and produced 4 tailored resumes.
+
+What failed / friction:
+1. **Context-size mismatch (fixed)**: the engine service used `serve.sh --profile
+   agent` = 131072 tokens while the Hermes provider advertised 262144, so the run
+   died at 131k with HTTP 400. Fixed by adding `CTX` override to `serve.sh` and
+   setting `Environment=CTX=262144` in `qwen4-engine.service` (now n_ctx 262144).
+2. **Duplicate sessions**: killing a CLI run does not stop the agent when it is
+   hosted by `hermes-gateway.service`; a relaunch created two concurrent sessions
+   working the same application. Stop with `hermes pause` + restart the gateway
+   (`systemctl --user restart hermes-gateway`) before relaunching.
+3. **Compression provider**: `auxiliary.compression` pointed at the unreachable
+   `custom:qwen4-tailnet`; switched to `custom:qwen4-rocm`.
+4. **UI micro-step inefficiency (the real blocker)**: Qwen4 spends 3-6
+   CDP/API steps per form field (resume dropdown, required selects, internship
+   date multi-select, "specify details" textareas). A ~50-minute turn was not
+   enough to submit one Handshake application. The model is fine at code/file
+   tasks (tailoring: 209 s, validator PASS), but the current chat/CDP loop is too
+   slow for ATS forms.
+
+Recommended next steps (pick one):
+- **A. Build one-shot ATS helpers** (`ats_interactor.py fill_handshake_quick_apply`
+  that sets all required selects/text fields with real events and verifies before
+  returning). This shrinks the agent loop from dozens of calls to 2-3 and benefits
+  any model. Highest leverage.
+- **B. Keep a hybrid**: Qwen4 for selection/tailoring (local, cheap), keep the
+  previous model/endpoint for the submission UI step, or keep
+  `custom:qwen4-tailnet` as the fallback for real runs.
+- **C. Enable Qwen4 for cron anyway** with longer slot budget and the helper layer;
+  expect a much slower slot until A is done.
+
+Current state left on the box: engine service running (262144 ctx, autostart),
+Hermes provider/aux fixed, resume jobs still disabled, all 2026-12-09 records
+terminal (`interrupted`), no concurrent sessions.
