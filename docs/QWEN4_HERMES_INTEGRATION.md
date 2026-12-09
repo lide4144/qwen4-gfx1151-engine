@@ -186,3 +186,31 @@ Recommended next steps (pick one):
 Current state left on the box: engine service running (262144 ctx, autostart),
 Hermes provider/aux fixed, resume jobs still disabled, all 2026-12-09 records
 terminal (`interrupted`), no concurrent sessions.
+
+## 9. Script-first ATS helper (2026-12-09 later)
+
+Added to `ResumeAgents/scripts/ats_interactor.py` (backup: `ats_interactor.py.bak-20261209`):
+
+- **`scan`** — read-only JSON of every visible form control: label, type, required,
+  value, options (native selects), `idx` (the element is tagged with
+  `data-ats-idx`), plus `required_unfilled`. Hidden 1x1 native selects (Handshake's
+  paired hidden controls) are excluded; visible react-select/combobox controls are
+  labelled from their field container.
+- **`fill-form --map FILE` / `--json`** — fills many controls in one call:
+  text/textarea via native setter with readback (trusted typing fallback), native
+  `<select>` by option text, checkbox/radio by label, custom dropdowns by opening
+  the listbox and clicking the option (keyboard `ArrowDown → type → Enter`
+  fallback). Returns `filled[]` and `required_unfilled[]`.
+
+Verified end-to-end on a local mock Handshake-style form (text, native select,
+custom combobox, textarea, checkbox): one call filled all fields, `scan` then
+reported `required_unfilled: []`. On the real Samsung Handshake form, one call
+filled Phone, "specify details", California resident answer (`Accept`) and work
+authorization (`Yes`); the remaining dropdowns (sponsorship, degree status,
+multi-select internship dates) still need option-text mapping and multi-select
+handling, and "How did you hear" is already set but reported as required-unfilled.
+
+The five resume jobs now carry a hard rule: use `scan` → `fill-form` first, only
+patch the residual `required_unfilled` manually, forbid per-field `browser_cdp`
+form filling, and re-scan before Submit. Jobs remain disabled until the dropdown
+handling is finished and one real slot completes.
