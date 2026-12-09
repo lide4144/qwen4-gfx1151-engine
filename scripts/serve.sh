@@ -14,6 +14,8 @@ MTP_MODEL="${MTP_MODEL:-/home/lide/Qwen4/models/mtp/MTP/mtp-Qwen4-35B-A3B-Q8_0.g
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 DASH_PORT="${DASH_PORT:-8090}"
+ALIAS="${ALIAS:-qwen4-local}"
+API_KEY="${API_KEY:-}"
 PROFILE="${PROFILE:-agent}"
 BIN="${BIN:-$ROOT/build-hip/bin}"
 DASHBOARD=0
@@ -43,7 +45,8 @@ else echo "llama-server not found; build the fork or set BIN=/path/to/build/bin"
 BENCH_BIN="$(dirname "$SERVER")/llama-bench"
 [[ -x "$BENCH_BIN" ]] || BENCH_BIN="$(command -v llama-bench || true)"
 
-COMMON=(-m "$MODEL" -ngl 999 -fa on --jinja -t "$(nproc)" --host "$HOST" --port "$PORT" --alias qwen4-local)
+COMMON=(-m "$MODEL" -ngl 999 -fa on --jinja -t "$(nproc)" --host "$HOST" --port "$PORT" --alias "$ALIAS")
+[[ -n "$API_KEY" ]] && COMMON+=(--api-key "$API_KEY")
 case "$PROFILE" in
   agent)  CTX=131072; B=16384; UB=16384; KV=f16;;
   long)   CTX=262144; B=8192;  UB=4096;  KV=f16;;

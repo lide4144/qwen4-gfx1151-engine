@@ -1,0 +1,105 @@
+# Running the Qwen4 engine as Hermes' local model
+
+Hermes (the cron/agent runtime) talks to any OpenAI-compatible endpoint through a
+`custom:<name>` provider. The local engine runs as `llama-server` with an alias and
+an API key so Hermes and the Hermes gateway can share it.
+
+## 1. Start the engine
+
+```bash
+cd ~/Projects/qwen4-gfx1151-engine
+MODEL=~/Qwen4/models/Qwen4-35B-A3B-Q4_K_M.gguf \
+BIN=$PWD/llama.cpp/build-hip/bin \
+LD_LIBRARY_PATH=/opt/rocm/core-10.1/lib:/opt/rocm/lib \
+PORT=18088 HOST=127.0.0.1 ALIAS=Qwen4-35B-A3B-ROCm API_KEY=qwen4-local \
+  scripts/serve.sh --profile agent
+```
+
+(Or install the user unit `deploy/systemd/qwen4-engine.service`; set `PORT`,
+`ALIAS`, `API_KEY`, `MODEL`, `BIN`, `LD_LIBRARY_PATH` in the unit's Environment=.)
+
+Key flags: `-c 262144 -b 16384 -ub 16384 -fa on -ctk/-ctv f16 --jinja`. Do **not**
+add `--reasoning off` here (see conflict below); control thinking from Hermes.
+
+## 2. Hermes provider config (`~/.hermes/config.yaml`)
+
+```yaml
+  qwen4-rocm:
+    api: http://127.0.0.1:18088/v1
+    name: Qwen4 ROCm (local engine)
+    api_key: qwen4-local
+    context_length: 262144
+    default_model: Qwen4-35B-A3B-ROCm
+    models:
+      Qwen4-35B-A3B-ROCm:
+        context_length: 262144
+        supports_tools: true
+        supports_reasoning: false
+        supports_vision: false
+    extra_body:
+      max_tokens: 16384
+```
+
+and in `agent.reasoning_overrides`:
+
+```yaml
+    Qwen4-35B-A3B-ROCm: none
+```
+
+Then use `--provider custom:qwen4-rocm -m Qwen4-35B-A3B-ROCm` (or set the cron job's
+provider/model fields to those values).
+
+## 3. What was tested (2026-12-09, same box)
+
+| test | setup | result |
+| --- | --- | --- |
+| API smoke | `/v1/models`, chat, tools, long prompt | OK; tool_calls returned correctly; prompt cache 93-100% |
+| Hermes CLI + shell tool | `hermes -z ... --provider custom:qwen4-rocm` | OK (`echo` tool executed) |
+| Resume job dry run, thinking ON | full job prompt, only steps 1-2 | 15.6 min, 17 API calls, 1-page tailored resume; no errors |
+| Resume job dry run, thinking OFF | same prompt, reasoning_override=none | ~6-7 min, 60 calls, 2 one-page tailored resumes; resolved browser/docx/PDF issues; no submissions |
+| Mini tailoring task | reasoning_override=none | 71 s, 8 calls, 1-page PDF |
+
+Tool calling, JSON payloads, browser CDP scripts, docx/soffice/pdfinfo and the
+prompt cache all worked; the main friction was **thinking-mode latency** and a
+**thinking config conflict** (below).
+
+## 4. Friction points and fixes
+
+1. **"Conflicting thinking settings" HTTP 500**
+   Hermes sends `reasoning_effort=low` (from `agent.reasoning_overrides`), while
+   `llama-server --reasoning off` injects `enable_thinking=false` into the Qwen4
+   Jinja template; the template raises if both are present. Fix: run the server
+   with default reasoning and set the model override to `none` in Hermes (as
+   above). Do not combine both mechanisms.
+2. **Thinking tokens dominate agent latency.** With thinking on, one agent turn
+   generated 2.5-3k tokens (85-120 s/call); with `none`, turns are 70-900 tokens
+   (3-30 s/call). For cron runs, keep `none`.
+3. **MTP speculative decoding is not worth it at agent context lengths.** At ~20k
+   context the draft acceptance was 0.26-0.30 (mean len 1.5-1.6), giving 31.9 tok/s
+   vs 33.4 tok/s without the draft. Keep the agent server without `-md`.
+4. **Long-context decode is ~30-35 tok/s** (vs 42-44 fresh) once context reaches
+   20-80k. This is inherent to the model/box; budget ~15-25 min for a 4-submission
+   cron run. Hermes compression (threshold 0.55 of 262k) can kick in during long
+   runs; verify compaction with a real run.
+5. **Provider/model naming**: the cron jobs currently point to the remote
+   `custom:qwen4-tailnet` / `qwen4-35b-a3b-ud-iq4_xs`. Switch them to
+   `custom:qwen4-rocm` / `Qwen4-35B-A3B-ROCm` when moving to the local engine.
+6. **Job prompt wording**: the resume job prompt says "本地 halogen 模型，无外泄面"
+   (its security/offline rationale). Update that line to name the local Qwen4
+   engine so the model's reasoning matches reality.
+7. **Tool quirks seen in the dry run** (not Qwen4-specific, but worth noting):
+   `browser_exec` refuses private/internal URLs (use terminal + CDP instead);
+   Handshake SPA cards need real CDP clicks; `docx` new-document styles must be
+   copied from the master; PDF trimming to one page took 3 passes on some roles.
+8. **Prompt cache** worked at 93-100% on llama-server, so repeated agent turns
+   mostly reuse the prefix - keep the prompt prefix stable (no reordering).
+
+## 5. Switch checklist for cron jobs
+
+1. Engine running on `127.0.0.1:18088`, health OK, model alias matches.
+2. `qwen4-rocm` provider block + `reasoning_overrides: none` in `config.yaml`.
+3. Update job `provider: custom:qwen4-rocm`, `model: Qwen4-35B-A3B-ROCm`.
+4. Update the prompt line that names the local model.
+5. Do one dry run (steps 1-2 only) per job type, then re-enable normally.
+6. Keep the remote qwen4-tailnet provider as fallback until the local path has
+   completed a full real run.
