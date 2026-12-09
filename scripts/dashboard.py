@@ -93,61 +93,79 @@ PAGE = """<!doctype html>
 <title>Qwen4 engine dashboard</title>
 <style>
 :root{--bg:#0f1117;--card:#171a23;--fg:#e8eaf0;--dim:#9aa0ad;--ok:#3ecf8e;--bad:#ef5b5b;--accent:#5aa9ff}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:18px 24px;border-bottom:1px solid #232838}
-h1{font-size:18px;margin:0;font-weight:650}.pill{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
-.on{background:rgba(62,207,142,.16);color:var(--ok)}.off{background:rgba(239,91,91,.16);color:var(--bad)}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;padding:24px}
-.card{background:var(--card);border:1px solid #232838;border-radius:14px;padding:16px}
-.card h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:0 0 10px}
-.big{font-size:30px;font-weight:700}.unit{font-size:13px;color:var(--dim);margin-left:4px}
-table{width:100%;border-collapse:collapse}td{padding:4px 0;border-bottom:1px solid #202634;font-size:13px}
-td:last-child{text-align:right;color:var(--dim)}canvas{width:100%;height:90px;display:block}
-footer{color:var(--dim);padding:0 24px 24px;font-size:12px}
+*{box-sizing:border-box}body{margin:0;background:#0f1117;color:#e8eaf0;font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif}
+header{display:flex;align-items:center;padding:16px 24px;border-bottom:1px solid #232838}
+h1{font-size:18px;margin:0;font-weight:650}
+.pill{margin-left:12px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.on{background:rgba(62,207,142,.16);color:#3ecf8e}.off{background:rgba(239,91,91,.16);color:#ef5b5b}
+#model{margin-left:10px;color:#9aa0ad}
+main{display:flex;flex-wrap:wrap;padding:20px;margin:-8px}
+.card{background:#171a23;border:1px solid #232838;border-radius:14px;padding:16px;flex:1 1 300px;margin:8px;min-width:280px}
+.card h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#9aa0ad;margin:0 0 10px}
+.big{font-size:32px;font-weight:700}.unit{font-size:13px;color:#9aa0ad;margin-left:4px}
+table{width:100%;border-collapse:collapse}td{padding:5px 0;border-bottom:1px solid #202634;font-size:13px}
+td:last-child{text-align:right;color:#9aa0ad}
+canvas{width:100%;height:90px;display:block}
+footer{color:#9aa0ad;padding:0 24px 24px;font-size:12px}
 </style></head><body>
-<header><h1>Qwen4-35B-A3B engine</h1><span id="status" class="pill off">connecting…</span>
-<span id="model" style="color:var(--dim)"></span></header>
+<header><h1>Qwen4-35B-A3B engine</h1><span id="status" class="pill off">connecting...</span><span id="model"></span></header>
 <main>
- <section class="card"><h2>Decode</h2><div><span id="dps" class="big">—</span><span class="unit">tok/s</span></div>
+ <section class="card"><h2>Decode</h2><div><span id="dps" class="big">-</span><span class="unit">tok/s</span></div>
   <canvas id="chart" width="600" height="90"></canvas></section>
- <section class="card"><h2>Prompt</h2><div><span id="pps" class="big">—</span><span class="unit">tok/s</span></div>
-  <table><tr><td>prompt tokens</td><td id="ptot">—</td></tr><tr><td>decoded tokens</td><td id="dtot">—</td></tr></table></section>
+ <section class="card"><h2>Prompt</h2><div><span id="pps" class="big">-</span><span class="unit">tok/s</span></div>
+  <table><tr><td>prompt tokens</td><td id="ptot">-</td></tr><tr><td>decoded tokens</td><td id="dtot">-</td></tr></table></section>
  <section class="card"><h2>Runtime</h2><table>
-  <tr><td>context</td><td id="ctx">—</td></tr><tr><td>slots busy</td><td id="busy">—</td></tr>
-  <tr><td>backend</td><td id="backend">—</td></tr></table></section>
+  <tr><td>context</td><td id="ctx">-</td></tr><tr><td>slots busy</td><td id="busy">-</td></tr>
+  <tr><td>backend</td><td id="backend">-</td></tr></table></section>
  <section class="card"><h2>Slots</h2><table id="slots"></table></section>
 </main>
-<footer>auto-refresh 2s · upstream <span id="up"></span> · tokens/s measured from /metrics counters</footer>
+<footer>auto-refresh 2s &middot; upstream <span id="up"></span> &middot; tokens/s measured from /metrics counters</footer>
 <script>
-const $=id=>document.getElementById(id);
-function fmt(n){return n==null||isNaN(n)?'—':(n>=100?(Math.round(n)).toLocaleString():n.toFixed(1))}
+function $(id){return document.getElementById(id)}
+function fmt(n){if(n===null||n===undefined||isNaN(n))return '-';return n>=100?Math.round(n).toString():Number(n).toFixed(1)}
 function draw(points){
-  const c=$('chart'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);
-  x.strokeStyle='#202634';x.lineWidth=1;for(let i=1;i<4;i++){const y=c.height*i/4;x.beginPath();x.moveTo(0,y);x.lineTo(c.width,y);x.stroke();}
-  if(!points.length)return;const max=Math.max(...points,1);
+  var c=$('chart'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);
+  x.strokeStyle='#202634';x.lineWidth=1;
+  for(var i=1;i<4;i++){var y=c.height*i/4;x.beginPath();x.moveTo(0,y);x.lineTo(c.width,y);x.stroke();}
+  if(!points.length)return;var max=Math.max.apply(null,points.concat([1]));
   x.strokeStyle='#5aa9ff';x.lineWidth=2;x.beginPath();
-  points.forEach((v,i)=>{const px=points.length<2?0:i*(c.width/(points.length-1));const py=c.height-(v/max)*(c.height-8)-4;i?x.lineTo(px,py):x.moveTo(px,py);});
+  for(var j=0;j<points.length;j++){
+    var px=points.length<2?0:j*(c.width/(points.length-1));
+    var py=c.height-(points[j]/max)*(c.height-8)-4;
+    if(j)x.lineTo(px,py);else x.moveTo(px,py);
+  }
   x.stroke();
 }
-async function tick(){
-  try{
-    const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
-    $('status').textContent=s.ok?'online':'offline';$('status').className='pill '+(s.ok?'on':'off');
-    $('up').textContent=s.upstream||'';
-    const p=s.props||{};const model=(p.model_path||'').split('/').pop();
-    $('model').textContent=model?('· '+model):'';
-    $('ctx').textContent=p.n_ctx||'—';
-    $('backend').textContent=(p.devices&&p.devices[0]&&p.devices[0].name)||'—';
-    const slots=s.slots||[];const busy=slots.filter(x=>x.is_processing).length;
-    $('busy').textContent=busy+' / '+slots.length;
-    $('slots').innerHTML=slots.map((x,i)=>`<tr><td>slot ${i}</td><td>${x.is_processing?'busy':'idle'} · n_ctx ${x.n_ctx??'—'}</td></tr>`).join('')||'<tr><td>no slots</td><td>—</td></tr>';
-    const dt=s.decode_tps||[],pt=s.prompt_tps||[];
-    $('dps').textContent=dt.length?fmt(dt[dt.length-1]):'—';
-    $('pps').textContent=pt.length?fmt(pt[pt.length-1]):'—';
-    $('ptot').textContent=fmt(s.counters?.prompt);$('dtot').textContent=fmt(s.counters?.decode);
-    draw(dt.map(x=>x[1]));
-    if(!s.ok)$('status').title=s.error||'';
-  }catch(e){$('status').textContent='dashboard error';$('status').className='pill off';}
+function tick(){
+  var req=new XMLHttpRequest();
+  req.onreadystatechange=function(){
+    if(req.readyState!==4)return;
+    try{
+      var s=JSON.parse(req.responseText);
+      $('status').innerHTML=s.ok?'online':'offline';
+      $('status').className='pill '+(s.ok?'on':'off');
+      $('up').innerHTML=s.upstream||'';
+      var p=s.props||{};
+      var parts=(p.model_path||'').split('/');
+      $('model').innerHTML=parts.length?('&middot; '+parts[parts.length-1]):'';
+      $('ctx').innerHTML=p.n_ctx||'-';
+      var devs=p.devices||[];
+      $('backend').innerHTML=(devs.length&&devs[0].name)?devs[0].name:'-';
+      var slots=s.slots||[],busy=0,rows='';
+      for(var i=0;i<slots.length;i++){if(slots[i].is_processing)busy++;
+        rows+='<tr><td>slot '+i+'</td><td>'+(slots[i].is_processing?'busy':'idle')+' &middot; n_ctx '+(slots[i].n_ctx||'-')+'</td></tr>';}
+      $('busy').innerHTML=busy+' / '+slots.length;
+      $('slots').innerHTML=rows||'<tr><td>no slots</td><td>-</td></tr>';
+      var dt=s.decode_tps||[],pt=s.prompt_tps||[];
+      $('dps').innerHTML=dt.length?fmt(dt[dt.length-1][1]):'-';
+      $('pps').innerHTML=pt.length?fmt(pt[pt.length-1][1]):'-';
+      var ctr=s.counters||{};
+      $('ptot').innerHTML=fmt(ctr.prompt);$('dtot').innerHTML=fmt(ctr.decode);
+      var arr=[];for(var k=0;k<dt.length;k++)arr.push(dt[k][1]);draw(arr);
+      if(!s.ok)$('status').title=s.error||'';
+    }catch(e){$('status').innerHTML='dashboard error';$('status').className='pill off';}
+  };
+  req.open('GET','/api/state',true);req.send();
 }
 setInterval(tick,2000);tick();
 </script></body></html>"""

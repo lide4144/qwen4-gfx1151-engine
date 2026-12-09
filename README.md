@@ -53,6 +53,8 @@ scripts/serve.sh --bench          # llama-bench 8K/32K/64K, cooled-box measureme
 
 ## Web dashboard
 
+![dashboard](docs/assets/dashboard.png)
+
 `scripts/dashboard.py` is a **zero-dependency** (stdlib only) web UI on `:8090`:
 live health, model/context, backend, busy slots, prompt/decode token counters,
 tokens/s sparkline, auto-refresh. Start with `scripts/serve.sh --dashboard` or as a
