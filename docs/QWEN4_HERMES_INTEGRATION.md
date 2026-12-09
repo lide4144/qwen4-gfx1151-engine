@@ -103,3 +103,40 @@ prompt cache all worked; the main friction was **thinking-mode latency** and a
 5. Do one dry run (steps 1-2 only) per job type, then re-enable normally.
 6. Keep the remote qwen4-tailnet provider as fallback until the local path has
    completed a full real run.
+
+## 6. Update 2026-12-09 (quality findings + final config)
+
+After the first dry runs we compared thinking modes on the tailoring step:
+
+| mode | tailoring result | time |
+| --- | --- | --- |
+| thinking `none` (server default reasoning, Hermes override none) | **broken**: two "tailored" resumes were byte-identical (same md5), the TECHNICAL SKILLS heading had no skills line at all | dry run 6-7 min for 2 steps |
+| thinking `low` | correct: skills line reordered for the JD (508 chars, 4/5 keywords present), 1 page, validator PASS | 209 s for 1 tailored resume |
+| thinking `low`, full 2-step dry run | correct, 1-page resume | 15.6 min |
+
+So the final config keeps **`Qwen4-35B-A3B-ROCm: low`** in
+`agent.reasoning_overrides` and the server runs with default reasoning (no
+`--reasoning off`).
+
+A validator was added to catch this class of failure automatically:
+`ResumeAgents/scripts/validate_tailored.py` checks 1-page PDF, a real skills line
+(not a placeholder), 2-4 project entries, and optional JD keyword coverage
+(`--jd-keywords java,linux,performance,inference,rocm`). It flags the thinking-off
+outputs correctly and passes the thinking-low one. The resume cron jobs now require
+running it (PASS required) and state that two resumes from one slot must not be
+byte-identical.
+
+## 7. Deployment done on this box
+
+- `systemctl --user qwen4-engine.service` (port 18088, alias `Qwen4-35B-A3B-ROCm`,
+  api key `qwen4-local`, autostart + linger enabled)
+- Hermes provider `qwen4-rocm` points at it (context 262144, tools on, reasoning off
+  at the provider level), `reasoning_overrides: low` for the model
+- Resume cron jobs switched to `custom:qwen4-rocm` / `Qwen4-35B-A3B-ROCm`; prompts
+  updated (local engine wording + validator requirement); backups kept as
+  `config.yaml.bak-20261209-qwen4` and `cron/jobs.json.bak-20261209-qwen4switch`
+- Remote `qwen4-tailnet` provider left configured as a fallback
+
+Remaining before enabling the jobs for real: one end-to-end slot with real
+submissions (irreversible) to verify ATS flows, timing (expect 20-40 min for 4
+submissions) and that long-run context compaction does not break the job.
