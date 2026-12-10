@@ -313,3 +313,30 @@ The five resume cron jobs now include the working recipe (scan -> fill-form ->
 gh_select_ladder for react-select, shadow-DOM upload, validation-error check,
 confirmation-page success). They remain disabled; next step is to enable one slot
 and let the pipeline run with Qwen4.
+
+## 13. Full manual slot: 4/4 submissions (2026-12-09)
+
+A complete slot was run manually with the scripted pipeline (no model turns needed
+for the form filling/submitting):
+
+| company | role | ATS | result |
+| --- | --- | --- | --- |
+| Eulerity | Backend Developer Intern | Greenhouse | submitted (confirmation page) |
+| Courier Health | SWE Intern (Summer 2027) | Greenhouse | submitted |
+| Scale AI | SWE Intern (Summer 2027) | Greenhouse | submitted |
+| Tanium | SWE Intern (Summer 2027) | Greenhouse | submitted |
+
+All four used: `fill-form` for text/tel fields, `gh_select_ladder.py` for every
+react-select (country, location, school, degree, discipline, GPA, grad date,
+demographics, yes/no questions), the pierce-shadow-DOM `upload_file` for the resume,
+then a Submit click; each ended on a Greenhouse "/confirmation" page with
+"Thank you for applying. Your application has been received."
+
+Screenshots: `tailored/<company>_*_apply_success_20261209.png`; ledger entries in
+`applied_log.json` (time_slot `us-manual-qwen4-test`).
+
+Caveats:
+- These four used the master resume (the point was to validate the submission path,
+  not JD tailoring); the normal pipeline should tailor first.
+- Handshake jobs (rosetta-select) still cannot be filled by script; those need the
+  agent/manual path. Greenhouse is fully covered.
