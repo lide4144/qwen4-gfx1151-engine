@@ -214,3 +214,41 @@ The five resume jobs now carry a hard rule: use `scan` → `fill-form` first, on
 patch the residual `required_unfilled` manually, forbid per-field `browser_cdp`
 form filling, and re-scan before Submit. Jobs remain disabled until the dropdown
 handling is finished and one real slot completes.
+
+## 10. Handshake rosetta-select blocker (final status, 2026-12-09)
+
+The script helper fills text inputs, textareas, native selects and checkboxes, and
+was verified end-to-end on a mock form. On the real Handshake apply modal it filled
+Phone, "specify details", the California-resident answer and the work-authorization
+answer in one call (4/7 required fields).
+
+However, Handshake's custom **rosetta-select** dropdowns (sponsorship, degree
+status, target internship dates) could not be opened programmatically:
+`aria-expanded` stays `false` and the `aria-controls` listbox stays `display:none`
+after every attempt we tried:
+
+- CDP trusted `Input.dispatchMouseEvent` (mousePressed/mouseReleased, with a
+  preceding mouseMoved and `buttons` set);
+- JS `element.click()` and JS `KeyboardEvent`/`PointerEvent` dispatch
+  (pointerdown/up, mousedown/up, click, ArrowDown, Enter);
+- setting the hidden native `<select>` value and dispatching `change`
+  (React reverts it — value stays `0`);
+- keyboard `ArrowDown → Input.insertText → Enter`.
+
+The component is a custom Web Component-like control (`rosetta-field__base
+rosetta-select__control` with an `<output>` and an arrow `<svg>`) and appears to
+require a handler path we have not found yet. Because these fields are required,
+**no application was submitted** in this round (an incomplete submission would be
+worse than none).
+
+Recommended path:
+1. Reverse-engineer rosetta-select further (inspect its JS bundle, or drive the
+   form with a real trusted click via XTEST/computer_use for just the dropdowns,
+   which is known to work for window-level input);
+2. Hybrid flow: helper fills everything it can in one call (text/native controls),
+   then the agent or XTEST only handles the reported `required_unfilled`
+   dropdowns - this cuts the old 3-6 steps/field loop to a handful;
+3. Verify on a non-Handshake ATS (Greenhouse/Lever/Workday native selects) where
+   the helper's select path is more likely to work unchanged.
+
+Resume cron jobs remain disabled until this is resolved.
