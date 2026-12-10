@@ -340,3 +340,31 @@ Caveats:
   not JD tailoring); the normal pipeline should tailor first.
 - Handshake jobs (rosetta-select) still cannot be filled by script; those need the
   agent/manual path. Greenhouse is fully covered.
+
+## 14. Handshake rosetta-select solved; slot reached 6 submissions (2026-12-09)
+
+The Handshake custom `rosetta-select` is fillable by script after all:
+
+1. `ctrl.click()` on the element with `[role=combobox][aria-controls="listbox-..."]`
+   opens the listbox (JS click is enough; no trusted mouse needed);
+2. wait ~1s, then `document.getElementById(<aria-controls first id>)` and
+   `[...lb.querySelectorAll('[role=option]')]`; click the option by text;
+3. verify via `.rosetta-select__output` text;
+4. multi-select fields (e.g. "target internship dates") use the same recipe;
+5. submit with a document-level `Submit Application` button click (the apply
+   overlay is **not** `role=dialog`), and treat "Applied on <date>" /
+   "Application submitted" as success.
+
+This is now exposed as
+`ats_interactor.py pick-select --text "<label>" --value "<option>"` and
+`ats_interactor.py click-button --text "Submit Application"`.
+
+With it, the Samsung Research America Handshake application was submitted
+("Applied on December 9, 2026", `tailored/samsung_handshake_apply_success_20261209.png`).
+Together with the earlier Greenhouse submissions, the manual slot ended with
+**6 submitted applications** (Samsung, Microsoft, Eulerity, Courier Health,
+Scale AI, Tanium) for the day.
+
+Earlier failed attempts were caused by (a) querying the listbox with a wrong id
+(the aria-controls value can contain two ids for multi-selects), and (b) looking
+for the submit button inside `[role=dialog]`, which Handshake does not use.
