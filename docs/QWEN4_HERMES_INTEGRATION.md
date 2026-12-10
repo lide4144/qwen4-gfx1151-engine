@@ -252,3 +252,41 @@ Recommended path:
    the helper's select path is more likely to work unchanged.
 
 Resume cron jobs remain disabled until this is resolved.
+
+## 11. XTEST fallback (implemented) + why rosetta-select still blocks
+
+`ats_interactor.py` now has an XTEST fallback path:
+
+- `focus` action: `Page.bringToFront` + `show-xephyr-window.sh` (brings the job
+  Chrome window from the hidden workspace back to the current one);
+- `_xtest_click(cx, cy)`: converts CDP viewport coordinates to DISPLAY=:2 root
+  coordinates using `xwininfo -root -tree` (Chrome window origin + 88 px tab/address
+  bar) and calls `job-xinput.py click`;
+- `_xtest_key(keysym)` for real key events;
+- in `fill-form`, when a custom dropdown does not reach `aria-expanded=true` after
+  CDP mouse events, it focuses the window, XTEST-clicks the control, then retries
+  the option lookup.
+
+Findings from the live run:
+
+1. **Background-tab trap (important)**: the job Chrome window was showing a
+   different tab (LinkedIn); CDP events went to the target tab but real XTEST
+   input went to the visible tab, and the Xephyr window sat on a hidden workspace.
+   After `Page.bringToFront` + `show-xephyr-window.sh`, a real XTEST click at
+   computed coordinates *did* focus the Phone input — coordinate conversion and
+   focus are correct.
+2. **rosetta-select still refuses to open** even with a real trusted XTEST click:
+   `aria-expanded` stays `false`, the `aria-controls` listbox stays
+   `display:none`. Also tried: mousedown/mouseup ladder on the control, JS
+   pointer events, keyboard (Down/Space/Return/Enter via XTEST and CDP), and
+   setting the hidden native `<select>` value (React reverts it). The widget is a
+   custom `rosetta-select` control and needs a handler path we have not found.
+3. Consequence: the seven required fields cannot all be filled by script yet, so
+   **no application was submitted**; today's four records remain `interrupted`.
+
+Recommended next steps:
+- Try the XTEST fallback on a Greenhouse/Lever/Workday form (native selects are
+  likely to work), to validate the full scripted fill→submit path there;
+- For Handshake specifically, reverse-engineer `rosetta-select` (its JS bundle or
+  a real mouse macro via computer_use) or leave the 3 dropdowns to the agent while
+  the helper fills the rest (hybrid); then submit.
