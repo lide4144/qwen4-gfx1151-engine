@@ -290,3 +290,26 @@ Recommended next steps:
 - For Handshake specifically, reverse-engineer `rosetta-select` (its JS bundle or
   a real mouse macro via computer_use) or leave the 3 dropdowns to the agent while
   the helper fills the rest (hybrid); then submit.
+
+## 12. First successful real submission (2026-12-09)
+
+A real application was submitted end-to-end with the scripted helper + Qwen4 engine
+(no agent turn needed for the form):
+
+- Target: **Eulerity - Backend Developer Intern** (Greenhouse, job 4709040006)
+- Filled: First/Last name, email, phone, work authorization (Yes), sponsorship (Yes)
+  via `fill-form` + `gh_select_ladder.py` for the react-select questions; resume
+  uploaded with the pierce-shadow-DOM `upload_file` path; country selected via the
+  ladder (`United States +1`).
+- Submit -> confirmation page: "Thank you for applying. Your application has been
+  received." Screenshot: `tailored/eulerity_backend_apply_success_20261209.png`;
+  logged in `applied_log.json` with status `submitted`.
+- Lesson: the first Submit attempt failed silently because the phone **Country**
+  combobox was empty; the page showed "Select a country". Always scan for visible
+  validation errors before/after Submit and treat the confirmation page as the only
+  success criterion (scan's `required_unfilled` can be stale for hidden proxy inputs).
+
+The five resume cron jobs now include the working recipe (scan -> fill-form ->
+gh_select_ladder for react-select, shadow-DOM upload, validation-error check,
+confirmation-page success). They remain disabled; next step is to enable one slot
+and let the pipeline run with Qwen4.
