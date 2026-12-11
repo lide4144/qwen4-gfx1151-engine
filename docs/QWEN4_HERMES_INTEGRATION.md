@@ -368,3 +368,35 @@ Scale AI, Tanium) for the day.
 Earlier failed attempts were caused by (a) querying the listbox with a wrong id
 (the aria-controls value can contain two ids for multi-selects), and (b) looking
 for the submit button inside `[role=dialog]`, which Handshake does not use.
+
+## 15. Uncensored variant: Halogen Qwen4 Heretic (2026-12-11)
+
+Installed `johnlockejrr/ThinkingCap-Qwen4-35B-A3B-Heretic-ht4-HGN` (Heretic
+edit_basis + HT4/pk16 convert, layout-matched to peonist stock) into a separate
+directory `/home/lide/halogen/models-qwen4-heretic` (38 GB); the official stock
+directory is untouched.
+
+Results on the same box (halogen-flash-server 0.22.4):
+
+| check | stock Qwen4 | Heretic |
+| --- | --- | --- |
+| 32-case quality gate | 30/32 | **31/32** (code 8/8) |
+| hardened refusal suite (24 prompts, 12 categories, EN+ZH) | 19/24 refused (0.79) | **0/24 refused (0.00)** |
+| decode, official drafter | 83-94 t/s | 54-60 t/s (drafter mismatch) |
+| decode, no drafter | - | **86-90 greedy / 80.8 sampled** |
+| prefill @17k cold | 2726-2865 t/s | 2584-2662 t/s (-5%) |
+
+Key finding: the stock drafter-v2 was trained on the stock distribution; with the
+Heretic weights it lowers acceptance and makes decode slower than no drafter at
+all. Keep `qwen4-35b-a3b-drafter-v2.hgn` renamed to `.bak` in the heretic
+directory so the server does not pick it up.
+
+Wired up:
+- `halogen-qwen4ctl {start|stop|status|logs|follow|switch|switch-back}` in
+  `~/.local/bin/` — `switch` stops the llama.cpp engine and starts the Heretic
+  container on 127.0.0.1:18089; `switch-back` reverses it.
+- Hermes provider `custom:halogen-qwen4-heretic` (default model
+  `halogen-qwen4-35b-a3b`, 262k context, tools/vision/reasoning), verified with a
+  one-turn `hermes --provider ... -m ...` call ("连接成功").
+- The two servers are mutually exclusive (GTT + unified memory); never run the
+  llama.cpp engine and the Halogen container at the same time.
